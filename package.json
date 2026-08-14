@@ -1,0 +1,73 @@
+{
+  "name": "el-baul-musical",
+  "version": "1.0.0",
+  "description": "Colecciona tu música a tu ritmo, de manera sencilla, sin afanes y Offline",
+  "main": "main.js",
+  "author": {
+    "name": "Sago",
+    "email": "sago.dominguez1507@gmail.com"
+  },
+  "homepage": "https://github.com/Sago1507/El-baul-musical",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:win": "electron-builder --win",
+    "dist:linux": "electron-builder --linux",
+    "dist:mac": "electron-builder --mac",
+    "android:prepare": "node scripts/prepare-android-web.js",
+    "android:add": "npm run android:prepare && cap add android",
+    "android:sync": "npm run android:prepare && cap sync android",
+    "android:open": "cap open android",
+    "android:apk": "cd android && gradlew.bat assembleDebug"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/cli": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor-firebase/authentication": "^7.5.0",
+    "electron": "^43.3.0",
+    "electron-builder": "^26.15.3",
+    "typescript": "^5.7.3"
+  },
+  "build": {
+    "appId": "com.sago.el-baul-musical",
+    "productName": "El Baúl Musical",
+    "files": [
+      "main.js",
+      "google-oauth-config.js",
+      "preload.js",
+      "renderer/**/*"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "win": {
+      "target": "nsis",
+      "icon": "icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "license": "LICENSE.txt",
+      "shortcutName": "El Baúl Musical",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "mac": {
+      "target": "dmg",
+      "icon": "icon.icns"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "icon.png"
+    }
+  },
+  "allowScripts": {
+    "electron-winstaller@5.4.0": true
+  }
+}

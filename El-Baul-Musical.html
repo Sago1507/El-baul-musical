@@ -1,0 +1,3549 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>El Baúl Musical — Catálogo Personal</title>
+
+<!--
+  ============================================================================
+  EL BAÚL MUSICAL — Catálogo personal de música (vinilos, CDs, casetes, etc.)
+  ============================================================================
+  Este es un proyecto personal de un solo archivo HTML (HTML + CSS + JS
+  embebidos) que usa Firebase (Auth + Firestore) como backend gratuito.
+
+  ⚠️ IMPORTANTE PARA QUIENES REUTILICEN ESTE CÓDIGO:
+  La sección de configuración de Firebase de más abajo (`firebaseConfig`)
+  pertenece a un proyecto de Firebase personal del autor original, dentro
+  de la capa gratuita ("Spark plan"). Si vas a crear tu propia versión de
+  esta app:
+    1. NO uses estas credenciales: crea tu propio proyecto en
+       https://console.firebase.google.com
+    2. Habilita "Authentication" (proveedor de Google) y "Firestore
+       Database" en tu proyecto nuevo.
+    3. Reemplaza el objeto `firebaseConfig` con el que te entregue TU
+       propio proyecto (Configuración del proyecto > Tus apps > SDK config).
+    4. Ajusta las reglas de seguridad de Firestore para que cada usuario
+       solo pueda leer/escribir sus propios documentos (ver estructura de
+       datos usada en `dbPut`, `dbDelete`, etc. más abajo: cada álbum se
+       guarda en la ruta users/{uid}/albums/{albumId}).
+    5. Para que la función "Compartir álbum" funcione (enlaces de solo
+       lectura vía Firebase Hosting, sin necesidad de iniciar sesión),
+       añade también esta regla para la colección "publicShares":
+         match /publicShares/{albumId} {
+           allow read: if true;
+           allow write: if request.auth != null;
+         }
+  Usar las credenciales originales del autor agotaría su cuota gratuita
+  y no te daría control sobre tus propios datos.
+  ============================================================================
+-->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-app.js";
+  import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithCredential, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-auth.js";
+  import { getFirestore, collection, doc, setDoc, deleteDoc, writeBatch, onSnapshot, getDoc, enableIndexedDbPersistence } from "https://www.gstatic.com/firebasejs/12.17.1/firebase-firestore.js";
+
+  // ── CONFIGURACIÓN DE FIREBASE (PROPIEDAD DEL AUTOR ORIGINAL) ──────────────
+  // Reemplaza este objeto completo con el `firebaseConfig` de TU PROPIO
+  // proyecto de Firebase antes de desplegar o publicar tu propia versión.
+  // No reutilices estas credenciales.
+  const firebaseConfig = {
+    apiKey: "AIzaSyB_tmz4a_6dHAw6USEPyjsWOccuwRLmVEw",
+    authDomain: "el-baul-musical.firebaseapp.com",
+    projectId: "el-baul-musical",
+    storageBucket: "el-baul-musical.firebasestorage.app",
+    messagingSenderId: "1018625652184",
+    appId: "1:1018625652184:web:a63b165004da46d1482ead"
+  };
+
+  // Inicializa Firebase con la configuración de arriba y habilita:
+  // - Auth (para iniciar sesión con Google)
+  // - Firestore (base de datos donde se guarda cada álbum)
+  // - Persistencia offline de Firestore vía IndexedDB, para poder seguir
+  //   viendo/editando el catálogo sin conexión a internet.
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const dbFs = getFirestore(app);
+  const persistenceReady = enableIndexedDbPersistence(dbFs)
+    .then(() => ({ ok: true }))
+    .catch(err => {
+      console.warn("Persistencia offline no disponible:", err);
+      return { ok: false, code: err.code };
+    });
+
+  // Expone las funciones de Firebase en `window.__fb` para que el resto de
+  // la app (el <script> normal más abajo, fuera del type="module") pueda
+  // usarlas sin tener que convertir todo el archivo en un módulo ES.
+  window.__fb = { auth, dbFs, GoogleAuthProvider, signInWithPopup, signInWithCredential, signOut, onAuthStateChanged, collection, doc, setDoc, deleteDoc, writeBatch, onSnapshot, persistenceReady, getDoc };
+</script>
+<!-- jsPDF + html2canvas: usados solo para generar la "Ficha PDF" exportable de cada álbum, capturando el mismo estilo visual de la interfaz. Todo (datos, fotos y lista de canciones agrupada por lado/disco) se arma en una sola hoja de dos columnas y se escala para caber en una única página A4. -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<style>
+  /* ============================================================
+     VARIABLES DE DISEÑO (tema "vinilo / ámbar")
+     Paleta cálida inspirada en carátulas de discos antiguos:
+     fondo oscuro, acentos ámbar/teal y tipografía serif para
+     títulos. Cambia estos valores para personalizar el tema.
+     ============================================================ */
+  :root{
+    --bg:#1C1712;
+    --bg-elev:#221B14;
+    --surface:#2B2318;
+    --surface-2:#372C1E;
+    --paper:#E9DDC3;
+    --amber:#C98A2C;
+    --amber-bright:#E7AE49;
+    --teal:#2F6E63;
+    --teal-bright:#41927F;
+    --text:#F1E9D9;
+    --text-muted:#A99A80;
+    --border:#4A3C29;
+    --danger:#B5493B;
+    --danger-bright:#D15E4E;
+    --radius:10px;
+    --font-display: Georgia, 'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', serif;
+    --font-body: 'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif;
+    --font-mono: 'Courier New', Courier, monospace;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    background:
+      radial-gradient(ellipse at 20% -10%, rgba(201,138,44,0.10), transparent 45%),
+      radial-gradient(ellipse at 90% 0%, rgba(47,110,99,0.10), transparent 40%),
+      var(--bg);
+    color:var(--text);
+    font-family:var(--font-body);
+    min-height:100vh;
+    -webkit-font-smoothing:antialiased;
+  }
+  ::selection{ background:var(--amber); color:#1C1712; }
+  a{color:var(--amber-bright);}
+  button{ font-family:inherit; cursor:pointer; }
+  input,select,textarea{ font-family:inherit; }
+  :focus-visible{ outline:2px solid var(--amber-bright); outline-offset:2px; }
+
+  /* ── Barra superior (logo, botones de login/exportar, etc.) ── */
+  header.appbar{
+    position:sticky; top:0; z-index:40;
+    background:linear-gradient(180deg, var(--bg-elev) 0%, rgba(34,27,20,0.96) 100%);
+    border-bottom:1px solid var(--border);
+    backdrop-filter:blur(6px);
+  }
+  .appbar-inner{
+    max-width:1200px; margin:0 auto; padding:14px 24px;
+    display:flex; align-items:center; gap:16px; flex-wrap:wrap;
+  }
+  .brand{ display:flex; align-items:center; gap:12px; margin-right:auto; }
+  .brand svg{ width:38px; height:38px; flex:none; }
+  .brand h1{
+    font-family:var(--font-display); font-weight:700; font-size:1.5rem;
+    margin:0; letter-spacing:0.3px; color:var(--paper);
+  }
+  .brand small{ display:block; color:var(--text-muted); font-size:0.72rem; letter-spacing:1.5px; text-transform:uppercase; }
+
+  .btn{
+    border:1px solid var(--border); background:var(--surface); color:var(--text);
+    padding:10px 16px; border-radius:8px; font-size:0.9rem; font-weight:600;
+    display:inline-flex; align-items:center; gap:8px; transition:all .15s ease;
+    white-space:nowrap;
+  }
+  .btn:hover{ background:var(--surface-2); border-color:var(--amber); }
+  .btn-primary{ background:var(--amber); border-color:var(--amber); color:#1C1712; }
+  .btn-primary:hover{ background:var(--amber-bright); border-color:var(--amber-bright); }
+  .btn-danger{ background:transparent; border-color:var(--danger); color:var(--danger-bright); }
+  .btn-danger:hover{ background:rgba(181,73,59,0.15); }
+  .btn-ghost{ background:transparent; border-color:transparent; color:var(--text-muted); }
+  .btn-ghost:hover{ color:var(--text); background:var(--surface); }
+  .btn-sm{ padding:6px 10px; font-size:0.78rem; }
+  .btn:disabled{ opacity:0.4; cursor:not-allowed; }
+
+  /* ── Barra de controles: buscador, selector de ámbito y orden ── */
+  .controls{
+    max-width:1200px; margin:0 auto; padding:18px 24px 0;
+    display:flex; gap:12px; flex-wrap:wrap; align-items:center;
+  }
+  .search-wrap{ position:relative; flex:1; min-width:220px; }
+  .search-wrap input{
+    width:100%; background:var(--surface); border:1px solid var(--border); color:var(--text);
+    padding:10px 14px 10px 38px; border-radius:8px; font-size:0.92rem;
+  }
+  .search-wrap svg{ position:absolute; left:12px; top:50%; transform:translateY(-50%); width:16px; height:16px; opacity:0.5; }
+  select.sortsel{
+    background:var(--surface); border:1px solid var(--border); color:var(--text);
+    padding:10px 12px; border-radius:8px; font-size:0.85rem;
+  }
+  .count-tag{ color:var(--text-muted); font-size:0.8rem; font-family:var(--font-mono); }
+
+  main{ max-width:1200px; margin:0 auto; padding:20px 24px 80px; }
+
+  /* ── Estado vacío: se muestra cuando el catálogo no tiene álbumes
+     o cuando la búsqueda/filtro no arroja resultados ── */
+  .empty-state{
+    text-align:center; padding:90px 20px; color:var(--text-muted);
+  }
+  .empty-state svg{ width:64px; height:64px; opacity:0.35; margin-bottom:18px; }
+  .empty-state h2{ font-family:var(--font-display); color:var(--paper); font-weight:700; font-size:1.4rem; margin:0 0 8px; }
+  .empty-state p{ max-width:420px; margin:0 auto 20px; line-height:1.5; }
+
+  /* ── Cuadrícula de álbumes y tarjeta tipo "carátula + disco" ──
+     Cada tarjeta simula una portada con el disco asomando, y al
+     pasar el mouse la carátula se desliza revelando el disco. ── */
+  .grid{
+    display:grid; grid-template-columns:repeat(auto-fill, minmax(210px,1fr)); gap:22px;
+  }
+  .card{
+    position:relative; cursor:pointer; outline:none;
+  }
+  .sleeve{
+    position:relative; aspect-ratio:1/1; border-radius:6px; overflow:visible;
+  }
+  .disc{
+    position:absolute; top:6%; right:-30%; width:88%; height:88%; border-radius:50%;
+    background:
+      repeating-radial-gradient(circle at 50% 50%, #0c0a08 0 2px, #171310 2px 4px);
+    box-shadow:inset 0 0 0 10px #100d0a, 0 6px 18px rgba(0,0,0,0.5);
+    transition:transform .35s cubic-bezier(.2,.7,.3,1);
+    z-index:1;
+  }
+  .disc::after{
+    content:""; position:absolute; top:50%; left:50%; width:26%; height:26%;
+    transform:translate(-50%,-50%); border-radius:50%;
+    background:var(--amber);
+    box-shadow:inset 0 0 0 2px #1C1712;
+  }
+  .disc::before{
+    content:""; position:absolute; top:50%; left:50%; width:5%; height:5%;
+    transform:translate(-50%,-50%); border-radius:50%; background:#1C1712; z-index:2;
+  }
+  .cover{
+    position:relative; z-index:2; width:100%; height:100%; border-radius:6px;
+    background:var(--surface-2) center/cover no-repeat;
+    box-shadow:0 8px 20px rgba(0,0,0,0.45), 0 1px 0 rgba(255,255,255,0.04) inset;
+    border:1px solid rgba(0,0,0,0.4);
+    display:flex; align-items:center; justify-content:center;
+    transition:transform .35s cubic-bezier(.2,.7,.3,1);
+    overflow:hidden;
+  }
+  .cover.no-photo{ color:var(--text-muted); }
+  .cover.no-photo svg{ width:34%; height:34%; opacity:0.35; }
+  .card:hover .cover{ transform:translateX(-10%) rotate(-1.5deg); }
+  .card:hover .disc{ transform:rotate(35deg); }
+
+  .format-badge{
+    position:absolute; top:8px; left:8px; z-index:3;
+    background:rgba(28,23,18,0.85); color:var(--paper); border:1px solid var(--amber);
+    font-family:var(--font-mono); font-size:0.65rem; letter-spacing:0.5px;
+    padding:3px 7px; border-radius:5px; text-transform:uppercase;
+  }
+  .year-stamp{
+    position:absolute; bottom:8px; right:8px; z-index:3;
+    background:rgba(28,23,18,0.85); color:var(--text-muted);
+    font-family:var(--font-mono); font-size:0.68rem;
+    padding:3px 7px; border-radius:5px;
+  }
+  .sync-badge{
+    position:absolute; bottom:8px; left:8px; z-index:3;
+    font-family:var(--font-mono); font-size:0.62rem; letter-spacing:0.2px;
+    padding:3px 7px; border-radius:5px; background:rgba(28,23,18,0.85);
+  }
+  .sync-badge.synced{ color:#7fbf7f; border:1px solid rgba(127,191,127,0.4); }
+  .sync-badge.pending{ color:#e0a94a; border:1px solid rgba(224,169,74,0.5); }
+  .upload-status{ font-size:0.72rem; margin-top:4px; min-height:1em; }
+  .upload-status.uploading{ color:var(--text-muted); }
+  .upload-status.error{ color:#e07a5f; }
+
+  .card-meta{ padding:12px 2px 0; }
+  .card-meta h3{
+    font-family:var(--font-display); font-size:1rem; font-weight:700; margin:0 0 2px;
+    color:var(--paper); line-height:1.25;
+  }
+  .card-meta .artist{ color:var(--amber-bright); font-size:0.86rem; font-weight:600; }
+  .card-meta .accomp{ color:var(--text-muted); font-size:0.78rem; margin-top:2px; }
+
+  
+  .modal-overlay{
+    position:fixed; inset:0; background:rgba(10,8,5,0.72); z-index:100;
+    display:flex; align-items:flex-start; justify-content:center;
+    padding:40px 16px; overflow-y:auto;
+  }
+  @keyframes fadeIn{ from{opacity:0;} to{opacity:1;} }
+  .modal{
+    background:var(--bg-elev); border:1px solid var(--border); border-radius:14px;
+    max-width:760px; width:100%; box-shadow:0 20px 60px rgba(0,0,0,0.6);
+    animation:slideUp .2s ease;
+  }
+  
+
+
+
+  @keyframes slideUp{ from{transform:translateY(14px);} to{transform:translateY(0);} }
+  .modal-header{
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    padding:20px 24px; border-bottom:1px solid var(--border);
+  }
+  .modal-header h2{ font-family:var(--font-display); margin:0; font-size:1.3rem; color:var(--paper); flex:1; min-width:0; overflow-wrap:break-word; }
+  .modal-body{ padding:24px; }
+  .modal-footer{
+    display:flex; justify-content:flex-end; gap:10px; padding:16px 24px;
+    border-top:1px solid var(--border);
+  }
+  .close-x{
+    background:transparent; border:none; color:var(--text-muted); font-size:1.4rem; line-height:1; padding:4px 8px;
+  }
+  .close-x:hover{ color:var(--text); }
+
+  
+  .field{ margin-bottom:16px; }
+  .field label{ display:block; font-size:0.8rem; color:var(--text-muted); margin-bottom:6px; font-weight:600; letter-spacing:0.2px; }
+  .field .hint{ font-size:0.72rem; color:var(--text-muted); margin-top:4px; }
+  .field input[type=text], .field input[type=date], .field input[type=number], .field select, .field textarea{
+    width:100%; background:var(--surface); border:1px solid var(--border); color:var(--text);
+    padding:10px 12px; border-radius:8px; font-size:0.92rem;
+  }
+  .field textarea{ resize:vertical; min-height:60px; }
+  .row2{ display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .row3{ display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; }
+  @media (max-width:600px){ .row2, .row3{ grid-template-columns:1fr; } }
+
+  .checkbox-row{ display:flex; align-items:center; gap:8px; margin-bottom:16px; }
+  .checkbox-row input{ width:16px; height:16px; }
+  .checkbox-row label{ font-size:0.88rem; color:var(--text); }
+
+  fieldset.section{
+    border:1px solid var(--border); border-radius:10px; padding:16px; margin:0 0 20px;
+  }
+  fieldset.section legend{
+    font-family:var(--font-display); font-weight:700; color:var(--amber-bright);
+    padding:0 8px; font-size:0.95rem;
+  }
+
+  .format-tabs{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
+  .format-tab{
+    padding:8px 14px; border-radius:20px; border:1px solid var(--border); background:var(--surface);
+    color:var(--text-muted); font-size:0.82rem; font-weight:600;
+  }
+  .format-tab.active{ background:var(--teal); border-color:var(--teal); color:var(--text); }
+
+  
+  .photo-slots{ display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:14px; margin-bottom:10px; }
+  .photo-slot{
+    border:1px dashed var(--border); border-radius:10px; padding:10px; text-align:center;
+    background:var(--surface);
+  }
+  .photo-slot .slot-label{ font-size:0.72rem; color:var(--text-muted); margin-bottom:8px; font-weight:600; }
+  .photo-slot .slot-label.required::after{ content:" *"; color:var(--danger-bright); }
+  .photo-preview{
+    width:100%; aspect-ratio:1/1; border-radius:6px; background:var(--surface-2) center/cover no-repeat;
+    display:flex; align-items:center; justify-content:center; margin-bottom:8px; overflow:hidden;
+  }
+  .photo-preview svg{ width:28%; height:28%; opacity:0.3; }
+  .photo-slot input[type=file]{ display:none; }
+  .photo-slot .slot-actions{ display:flex; gap:6px; justify-content:center; }
+
+  .invitado-row{ display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+  .invitado-row input{ flex:1; }
+
+  .extra-photos-list{ display:grid; grid-template-columns:repeat(auto-fill,minmax(140px,1fr)); gap:14px; margin-top:10px; }
+  .extra-photo-item{ border:1px solid var(--border); border-radius:10px; padding:10px; background:var(--surface); }
+  .extra-photo-item input[type=text]{
+    width:100%; margin-top:6px; background:var(--bg-elev); border:1px solid var(--border); color:var(--text);
+    padding:6px 8px; border-radius:6px; font-size:0.76rem;
+  }
+
+  
+  .discogs-toolbar{ display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; }
+  .discogs-toolbar .field{ flex:1; min-width:200px; margin-bottom:0; }
+  .discogs-token-toggle{ margin-top:10px; }
+  .discogs-token-toggle summary{ cursor:pointer; color:var(--text-muted); font-size:0.8rem; }
+  .discogs-results-list{ display:flex; flex-direction:column; gap:8px; margin-top:12px; max-height:340px; overflow-y:auto; }
+  .discogs-result-item{
+    display:flex; gap:10px; align-items:center; border:1px solid var(--border); border-radius:8px;
+    padding:8px; background:var(--surface); cursor:pointer; transition:border-color .15s ease, background .15s ease;
+  }
+  .discogs-result-item:hover{ border-color:var(--amber); background:var(--surface-2); }
+  .discogs-result-thumb{
+    width:44px; height:44px; flex:none; border-radius:5px; background:var(--surface-2) center/cover no-repeat;
+  }
+  .discogs-result-title{ font-size:0.86rem; font-weight:600; color:var(--paper); line-height:1.25; }
+  .discogs-result-meta{ font-size:0.74rem; color:var(--text-muted); margin-top:2px; }
+
+  .discogs-pick-list{ display:flex; flex-direction:column; gap:10px; }
+  .discogs-pick-row{
+    display:flex; gap:10px; align-items:flex-start; border:1px solid var(--border); border-radius:8px;
+    padding:10px 12px; background:var(--surface); cursor:pointer;
+  }
+  .discogs-pick-row input[type=checkbox]{ width:16px; height:16px; margin-top:2px; flex:none; }
+  .discogs-pick-label{ font-size:0.88rem; font-weight:600; color:var(--text); }
+  .discogs-pick-preview{ font-size:0.76rem; color:var(--text-muted); margin-top:3px; line-height:1.5; }
+
+  
+  .track-row{
+    display:grid; grid-template-columns:28px 1fr 1fr auto; gap:8px; align-items:start; margin-bottom:8px;
+    background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px;
+  }
+  .track-row .track-num{ color:var(--text-muted); font-family:var(--font-mono); font-size:0.85rem; padding-top:8px; text-align:center; }
+  .track-row .track-fields{ display:flex; flex-direction:column; gap:6px; }
+  .track-row input.track-name{
+    background:var(--bg-elev); border:1px solid var(--border); color:var(--text);
+    padding:8px 10px; border-radius:6px; font-size:0.9rem;
+  }
+  .track-row input.track-accomp{
+    background:var(--bg-elev); border:1px solid var(--border); color:var(--amber-bright);
+    padding:6px 10px; border-radius:6px; font-size:0.78rem;
+  }
+  .track-row .track-small{ display:flex; gap:6px; }
+  .track-row .track-small input{
+    background:var(--bg-elev); border:1px solid var(--border); color:var(--text-muted);
+    padding:6px 8px; border-radius:6px; font-size:0.74rem; flex:1;
+  }
+  .track-row .track-compositores{ margin-bottom:6px; }
+  .track-row .track-compositor-row{ display:flex; gap:6px; margin-bottom:4px; }
+  .track-row .track-compositor-row input{
+    background:var(--bg-elev); border:1px solid var(--border); color:var(--text-muted);
+    padding:6px 8px; border-radius:6px; font-size:0.74rem; flex:1;
+  }
+  .track-row .track-compositor-row button{ padding:4px 8px; font-size:0.7rem; flex:none; }
+  .track-row .btn-addcomp{ padding:4px 8px; font-size:0.7rem; margin-bottom:6px; }
+  .track-row .track-actions{ display:flex; flex-direction:column; gap:4px; }
+  .track-row .track-actions button{ padding:4px 8px; font-size:0.7rem; }
+
+  
+  .detail-hero{ display:flex; gap:20px; margin-bottom:18px; flex-wrap:wrap; }
+  .detail-cover{
+    width:220px; height:220px; flex:none; border-radius:8px; background:var(--surface-2) center/cover no-repeat;
+    box-shadow:0 10px 30px rgba(0,0,0,0.5); border:1px solid var(--border);
+  }
+  .detail-info h2{ font-family:var(--font-display); font-size:1.6rem; margin:0 0 4px; color:var(--paper); }
+  .detail-info .artist-line{ color:var(--amber-bright); font-weight:700; font-size:1.05rem; margin-bottom:2px; }
+  .detail-info .accomp-line{ color:var(--teal-bright); font-size:0.9rem; margin-bottom:10px; }
+  .detail-info dl{ display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:0.85rem; margin:0; }
+  .detail-info dt{ color:var(--text-muted); }
+  .detail-info dd{ margin:0; color:var(--text); }
+
+  .gallery{ display:grid; grid-template-columns:repeat(auto-fill,minmax(120px,1fr)); gap:12px; margin-bottom:22px; }
+  .gallery-item{ cursor:zoom-in; }
+  .gallery-item img{ width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:8px; border:1px solid var(--border); }
+  .gallery-item .g-label{ font-size:0.68rem; color:var(--text-muted); margin-top:4px; text-align:center; }
+
+  .tracklist-table{ width:100%; border-collapse:collapse; }
+  .tracklist-table th{
+    text-align:left; font-size:0.72rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;
+    padding:6px 10px; border-bottom:1px solid var(--border);
+  }
+  .tracklist-table td{ padding:9px 10px; border-bottom:1px solid rgba(74,60,41,0.4); vertical-align:top; }
+  .tracklist-table td.tnum{ color:var(--text-muted); font-family:var(--font-mono); width:28px; }
+  .tracklist-table td.tname{ font-weight:600; }
+  .tracklist-table .tsub{ display:block; font-size:0.72rem; color:var(--text-muted); font-weight:400; margin-top:2px; }
+  .tracklist-table .taccomp{ color:var(--teal-bright); font-size:0.78rem; }
+
+  
+  .lightbox{
+    position:fixed; inset:0; background:rgba(0,0,0,0.9); z-index:200;
+    display:flex; align-items:center; justify-content:center; padding:30px; cursor:zoom-out;
+  }
+  .lightbox img{ max-width:100%; max-height:90vh; border-radius:6px; box-shadow:0 10px 40px rgba(0,0,0,0.6); }
+
+  .toolbar-detail{ display:flex; gap:8px; margin-top:8px; }
+
+  .toast{
+    position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+    background:var(--surface-2); border:1px solid var(--amber); color:var(--text);
+    padding:12px 20px; border-radius:8px; font-size:0.88rem; z-index:300;
+    box-shadow:0 10px 30px rgba(0,0,0,0.4); animation:fadeIn .15s ease;
+  }
+
+  .footer-note{ text-align:center; color:var(--text-muted); font-size:0.74rem; padding:20px 24px 40px; }
+
+  
+  @media (max-width:640px){
+    
+
+
+    header.appbar{ backdrop-filter:none; background:var(--bg-elev); }
+
+    
+
+
+
+    .modal-overlay{ transform:translateZ(0); -webkit-transform:translateZ(0); }
+
+    .appbar-inner{ padding:12px 16px; gap:10px; }
+    .brand{ flex:1 1 100%; margin-right:0; }
+    .appbar-inner > .btn{ flex:1 1 auto; justify-content:center; padding:9px 12px; font-size:0.82rem; }
+
+    .controls{ padding:14px 16px 0; gap:10px; }
+    .search-wrap{ flex:1 1 100%; min-width:0; }
+    select.sortsel{ flex:1 1 100%; }
+    .count-tag{ flex:1 1 100%; text-align:right; }
+
+    main{ padding:16px 16px 60px; }
+    .grid{ grid-template-columns:repeat(auto-fill, minmax(148px,1fr)); gap:14px; }
+    .card-meta h3{ font-size:0.92rem; }
+    .card-meta .artist{ font-size:0.8rem; }
+
+    .modal-overlay:not(#loginOverlay){ padding:14px 8px; }
+    .modal-overlay:not(#loginOverlay) > .modal{ max-width:none; width:100%; }
+    .modal-header{ padding:16px; }
+    .modal-body{ padding:16px; }
+    .modal-footer{ padding:12px 16px; flex-wrap:wrap; }
+    .modal-footer .btn{ flex:1 1 auto; justify-content:center; }
+
+    .detail-hero{ justify-content:center; }
+    .detail-cover{ width:min(56vw,220px); height:min(56vw,220px); margin:0 auto; }
+    .detail-info{ text-align:center; }
+    .detail-info dl{ text-align:left; }
+    .detail-info dd{ overflow-wrap:break-word; }
+    .toolbar-detail{ justify-content:center; flex-wrap:wrap; }
+
+    .row2, .row3{ grid-template-columns:1fr; }
+
+    
+    .track-row{ grid-template-columns:1fr; gap:12px; margin-bottom:14px; padding:12px; }
+    .track-row .track-num{ text-align:left; padding-top:0; font-weight:700; }
+    .track-row .track-fields{ gap:8px; }
+    .track-row .track-small{ gap:8px; }
+    .track-row .track-compositor-row{ margin-bottom:6px; }
+    .track-row .track-fields + .track-fields{
+      margin-top:2px; padding-top:12px; border-top:1px solid var(--border);
+    }
+    .track-row .track-actions{ flex-direction:row; gap:8px; margin-top:2px; }
+    .track-row .track-actions button{ flex:1; padding:8px; }
+
+    
+    .tracklist-table thead{ display:none; }
+    .tracklist-table, .tracklist-table tbody, .tracklist-table tr, .tracklist-table td{ display:block; width:100%; }
+    .tracklist-table tr{
+      background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px;
+      margin-bottom:10px;
+    }
+    .tracklist-table td{ padding:2px 0; border-bottom:none; }
+    .tracklist-table td.tnum{
+      display:inline-block; width:auto; color:var(--amber-bright); font-weight:700; margin-bottom:4px;
+    }
+    .tracklist-table td.tname{ margin-bottom:6px; }
+    .tracklist-table td.taccomp::before{
+      content:attr(data-label) ": "; color:var(--text-muted); font-weight:600;
+    }
+    .tracklist-table{ font-size:0.85rem; }
+
+    .discogs-toolbar .field{ min-width:100%; }
+    .discogs-result-title, .discogs-pick-label{ overflow-wrap:break-word; }
+  }
+
+  /* ── Pestañas de vista (Álbumes / Artistas) y sistema de enlaces de
+     redirección para artista / disquera / género ── */
+  .view-tabs{ display:flex; gap:8px; margin-bottom:18px; flex-wrap:wrap; }
+  .view-tab{
+    background:var(--surface); border:1px solid var(--border); color:var(--text-muted);
+    padding:8px 18px; border-radius:999px; font-size:0.85rem; font-weight:600;
+  }
+  .view-tab:hover{ color:var(--text); }
+  .view-tab.active{ background:var(--amber); color:#1C1712; border-color:var(--amber); }
+
+  .entity-link{ color:var(--amber-bright); cursor:pointer; text-decoration:none; }
+  .entity-link:hover{ text-decoration:underline; }
+
+  .entity-grid{ display:grid; grid-template-columns:repeat(auto-fill, minmax(180px,1fr)); gap:14px; }
+  .entity-card{
+    background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
+    padding:18px 14px; text-align:center; font-weight:600; color:var(--text); cursor:pointer;
+  }
+  .entity-card:hover{ border-color:var(--amber); color:var(--amber-bright); }
+
+  .entity-detail-header{ margin-bottom:8px; }
+  .entity-back{
+    background:none; border:none; color:var(--text-muted); font-size:0.82rem;
+    margin-bottom:10px; padding:0; cursor:pointer;
+  }
+  .entity-back:hover{ color:var(--amber-bright); }
+  .artist-bio{
+    background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);
+    padding:12px 14px; margin:10px 0 6px; font-size:0.85rem; line-height:1.55; color:var(--text);
+    max-width:760px;
+  }
+  .artist-bio.loading{ color:var(--text-muted); font-style:italic; }
+
+  /* ── Mosaicos (canciones agrupadas dentro de una sola pista) ── */
+  .mosaico-toggle{ display:flex; align-items:center; gap:6px; margin:2px 0 8px; font-size:0.76rem; color:var(--text-muted); }
+  .mosaico-toggle input{ width:14px; height:14px; }
+  .mosaico-box{ border-left:2px solid var(--teal); padding:6px 0 2px 12px; margin:4px 0 2px; }
+  .mosaico-song-row{
+    display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; align-items:center;
+    background:var(--bg-elev); padding:6px 8px; border-radius:6px;
+  }
+  .mosaico-song-row input{
+    background:var(--surface); border:1px solid var(--border); color:var(--text);
+    padding:6px 8px; border-radius:5px; font-size:0.78rem;
+  }
+  .mosaico-song-row .m-nombre{ flex:1 1 140px; }
+  .mosaico-song-row .m-genero, .mosaico-song-row .m-interprete{ flex:1 1 90px; }
+  tr.mosaico-sub-row .tname{ color:var(--text-muted); font-weight:400; }
+</style>
+</head>
+<body>
+
+<div id="loginOverlay" class="modal-overlay" style="display:flex;">
+  <div class="modal" style="max-width:360px; text-align:center; padding:28px 20px;">
+    <h2 style="font-family:var(--font-display); color:var(--paper); margin-top:0;">El Baúl Musical</h2>
+    <p style="color:var(--text-muted); margin-bottom:24px;">Inicia sesión para sincronizar tu colección.</p>
+    <button class="btn btn-primary" id="btnGoogleLogin" style="width:100%; justify-content:center;">Continuar con Google</button>
+  </div>
+</div>
+
+<header class="appbar">
+  <div class="appbar-inner">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" aria-hidden="true">
+        <circle cx="20" cy="20" r="18" fill="#100d0a" stroke="#C98A2C" stroke-width="1.5"/>
+        <circle cx="20" cy="20" r="13" fill="none" stroke="#3a2f21" stroke-width="1"/>
+        <circle cx="20" cy="20" r="9" fill="none" stroke="#3a2f21" stroke-width="1"/>
+        <circle cx="20" cy="20" r="6" fill="#C98A2C"/>
+        <circle cx="20" cy="20" r="1.6" fill="#100d0a"/>
+      </svg>
+      <div>
+        <h1>El Baúl Musical</h1>
+        <small>Catálogo personal &middot; sin conexión</small>
+      </div>
+    </div>
+    <button class="btn btn-ghost btn-sm" id="btnExport">Exportar copia</button>
+    <button class="btn btn-ghost btn-sm" id="btnImport">Importar</button>
+    <input type="file" id="importFile" accept="application/json" multiple style="display:none">
+    <button class="btn btn-primary" id="btnNuevo">+ Añadir álbum</button>
+    <button class="btn btn-ghost btn-sm" id="btnLogout" title="Cerrar sesión">Cerrar sesión</button>
+  </div>
+  <div class="controls">
+    <div class="search-wrap">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input type="text" id="searchInput" placeholder="Buscar por álbum, artista, disquera, año o canción…">
+    </div>
+    <select class="sortsel" id="searchScopeSelect" title="Buscar en">
+      <option value="todos">Buscar en: Todos los campos</option>
+      <option value="album">Solo álbum</option>
+      <option value="artista">Solo artista principal</option>
+      <option value="acompanante">Solo acompañamiento musical</option>
+      <option value="disquera">Solo disquera</option>
+      <option value="anio">Solo año</option>
+      <option value="formato">Solo formato</option>
+      <option value="cancion">Solo nombre de canción</option>
+    </select>
+    <select class="sortsel" id="sortSelect">
+      <option value="fecha_desc">Fecha (más reciente)</option>
+      <option value="fecha_asc">Fecha (más antigua)</option>
+      <option value="creado_desc">Añadido recientemente</option>
+      <option value="album_asc">Álbum (A–Z)</option>
+      <option value="artista_asc">Artista (A–Z)</option>
+      <option value="acompanante_asc">Acompañamiento musical (A–Z)</option>
+    </select>
+    <span class="count-tag" id="countTag"></span>
+  </div>
+</header>
+
+<main>
+  <div class="view-tabs" id="viewTabs">
+    <button type="button" class="view-tab active" data-view="albums">Álbumes</button>
+    <button type="button" class="view-tab" data-view="artistas">Artistas</button>
+  </div>
+  <div id="gridContainer"></div>
+</main>
+
+<div class="footer-note">Todo se guarda localmente en este navegador (IndexedDB). Usa "Exportar copia" con frecuencia para respaldar tu colección en un archivo.</div>
+
+<div id="modalRoot"></div>
+<div id="toastRoot"></div>
+
+<script>
+/*
+ * ============================================================================
+ * LÓGICA DE LA APLICACIÓN (IIFE en modo estricto)
+ * ============================================================================
+ * Todo el código de aquí en adelante se ejecuta dentro de una función
+ * autoinvocada para no contaminar el objeto global `window` (salvo por los
+ * pocos puntos de entrada que se exponen explícitamente en `window.__discApp`
+ * y `window.__fb`, este último definido en el <script type="module"> de
+ * arriba).
+ *
+ * Estructura general del archivo, de aquí hacia abajo:
+ *   1. Capa de datos / Firestore (dbPut, dbDelete, dbClearAll)
+ *   2. Utilidades de cálculo de peso y compresión de fotos
+ *   3. Estado global de la app (albums, filtros, orden, etc.)
+ *   4. Helpers de formato (fechas, textos, badges)
+ *   5. Render del catálogo (grid de tarjetas)
+ *   6. Formulario de alta/edición de álbum (modal)
+ *   7. Vista de detalle de álbum
+ *   8. Integración con la API de Discogs (autocompletar datos de un álbum)
+ *   9. Exportar / importar copias de seguridad en JSON
+ *   10. Sincronización en tiempo real con Firestore + autenticación
+ *   11. Exportar ficha de un álbum a PDF (jsPDF + html2canvas)
+ * ============================================================================
+ */
+(function(){
+"use strict";
+
+
+/* ----------------------------------------------------------------------
+ * CAPA DE DATOS (Firestore)
+ * Cada álbum se guarda como un documento en:
+ *   users/{currentUid}/albums/{album.id}
+ * Es decir, cada usuario autenticado con Google solo ve y modifica su
+ * propia subcolección de álbumes. Estas escrituras son "fire-and-forget"
+ * (no se espera aquí a que terminen desde el resto de la app) para que
+ * la interfaz responda al instante y funcione offline; Firestore hace la
+ * sincronización real en segundo plano cuando vuelve la conexión.
+ * ---------------------------------------------------------------------- */
+async function dbPut(album){
+  const { dbFs, doc, setDoc } = window.__fb;
+  await setDoc(doc(dbFs, "users", currentUid, "albums", album.id), album);
+  return album;
+}
+
+async function dbDelete(id){
+  const { dbFs, doc, deleteDoc } = window.__fb;
+  await deleteDoc(doc(dbFs, "users", currentUid, "albums", id));
+}
+
+async function dbClearAll(){
+  if(!albums.length) return;
+  const { dbFs, doc, writeBatch } = window.__fb;
+  const batch = writeBatch(dbFs);
+  albums.forEach(a => {
+    batch.delete(doc(dbFs, "users", currentUid, "albums", a.id));
+  });
+  await batch.commit();
+}
+
+
+// Firestore rechaza documentos de más de ~1 MB. Este límite se usa para
+// avisar al usuario ANTES de guardar si un álbum (con sus fotos en base64
+// incluidas) va a superar ese tope.
+const FIRESTORE_DOC_LIMIT = 1000000; 
+
+function calcularPesoAlbum(f){
+  try{ return new Blob([JSON.stringify(f)]).size; }
+  catch(e){ return JSON.stringify(f).length; } 
+}
+
+function desglosePesoFotos(f){
+  const resultado = [];
+  const slotDefs = getSlotsForFormat(f.formato);
+  const labelPorClave = {};
+  slotDefs.forEach(s => { labelPorClave[s.key] = s.label; });
+  const slots = (f.fotos && f.fotos.slots) || {};
+  for(const key of Object.keys(slots)){
+    const foto = slots[key];
+    if(foto && foto.data){
+      resultado.push({ label: labelPorClave[key] || key, bytes: new Blob([foto.data]).size });
+    }
+  }
+  const extra = (f.fotos && f.fotos.extra) || [];
+  extra.forEach((foto, i) => {
+    if(foto && foto.data){
+      resultado.push({ label: foto.label ? `Foto adicional: ${foto.label}` : `Foto adicional #${i+1}`, bytes: new Blob([foto.data]).size });
+    }
+  });
+  resultado.sort((a,b) => b.bytes - a.bytes);
+  return resultado;
+}
+
+
+/* ----------------------------------------------------------------------
+ * ESTADO GLOBAL DE LA APLICACIÓN
+ * Esta app no usa ningún framework: es un modelo de estado simple en
+ * variables `let`, con funciones de render que reconstruyen el HTML
+ * relevante (`renderGrid`, `renderFormBody`, etc.) cada vez que cambia
+ * algo. No hay virtual DOM ni reactividad automática.
+ * ---------------------------------------------------------------------- */
+let albums = [];        // Colección completa de álbumes del usuario (viene de Firestore)
+let searchTerm = "";
+let searchScope = "todos";  // Campo sobre el que busca: álbum, artista, año, canción, etc.
+let sortMode = "fecha_desc";
+let currentUid = null;      // uid del usuario autenticado en Firebase
+let unsubscribeAlbums = null; // función para cancelar el listener de onSnapshot al cerrar sesión
+let syncStatus = {};    // Por id de álbum: true = ya confirmado en el servidor, false = escritura pendiente/offline
+
+// ── Vistas alternas (Álbumes / Artistas / detalle de entidad) y sistema
+// de redirección para artista, disquera y género ──
+let currentView = "albums";   // "albums" | "artistas" | "entidad"
+let entityFilter = null;      // {tipo:'artista'|'disquera'|'genero', valor:'...'}
+let artistBios = {};          // clave (nombre en minúsculas) -> {loading, texto, url, error}
+
+
+function uid(){ return 'a_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8); }
+
+function escapeHtml(s){
+  if(s===undefined || s===null) return "";
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fileToDataUrl(file){
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+
+// Genera una miniatura JPEG (redimensionada y comprimida) a partir de una
+// imagen en base64, usando un <canvas> oculto. Se usa para las vistas en
+// cuadrícula, mientras que la foto original (o su versión "remasterizada"
+// por IA) se conserva aparte para la vista de detalle/lightbox.
+function generateThumbnail(dataUrl, maxSize = 420, quality = 0.82){
+  return new Promise((resolve) => {
+    try{
+      const img = new Image();
+      img.onload = () => {
+        let w = img.naturalWidth, h = img.naturalHeight;
+        if(!w || !h){ resolve(null); return; }
+        if(w > h){ if(w > maxSize){ h = Math.round(h * maxSize / w); w = maxSize; } }
+        else { if(h > maxSize){ w = Math.round(w * maxSize / h); h = maxSize; } }
+        const canvas = document.createElement("canvas");
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        try{ resolve(canvas.toDataURL("image/jpeg", quality)); }
+        catch(e){ resolve(null); } 
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    }catch(e){ resolve(null); }
+  });
+}
+
+// Compresión progresiva de fotos: se intenta cada paso (de mayor a menor
+// calidad/tamaño) hasta que el resultado pese menos que FOTO_PESO_OBJETIVO
+// (bytes), para mantener cada álbum dentro del límite de Firestore aun
+// con varias fotos adjuntas.
+const FOTO_PESO_OBJETIVO = 180000; 
+const FOTO_PASOS = [
+  { maxSize: 1100, quality: 0.75 },
+  { maxSize: 900,  quality: 0.65 },
+  { maxSize: 750,  quality: 0.58 },
+  { maxSize: 600,  quality: 0.5  },
+  { maxSize: 480,  quality: 0.45 },
+];
+
+async function comprimirFotoCompleta(dataUrl){
+  let mejorIntento = dataUrl;
+  for(const paso of FOTO_PASOS){
+    const comprimida = await generateThumbnail(dataUrl, paso.maxSize, paso.quality);
+    if(comprimida){
+      mejorIntento = comprimida;
+      if(comprimida.length <= FOTO_PESO_OBJETIVO) break;
+    }
+  }
+  return mejorIntento;
+}
+
+function getDisplayPhoto(photoObj){
+  if(!photoObj) return null;
+  return photoObj.thumb || photoObj.data || null;
+}
+
+function normalizarDuracion(str){
+  if(!str) return "";
+  let s = str.trim();
+  if(!s) return "";
+  // admite "345" o "3.45" como 3:45, además de "3:45" tal cual
+  if(/^\d+[.,]\d{1,2}$/.test(s)) s = s.replace(",", ".").replace(".", ":");
+  else if(/^\d{3,4}$/.test(s)) s = s.length===3 ? `${s[0]}:${s.slice(1)}` : `${s.slice(0,2)}:${s.slice(2)}`;
+  const partes = s.split(":").map(p => parseInt(p,10));
+  if(partes.some(p => isNaN(p)) || partes.length < 2 || partes.length > 3) return "";
+  const segs = partes.length === 3 ? partes[0]*3600 + partes[1]*60 + partes[2] : partes[0]*60 + partes[1];
+  return formatSegundos(segs);
+}
+function duracionASegundos(str){
+  if(!str) return 0;
+  const partes = str.trim().split(":").map(p => parseInt(p,10));
+  if(partes.some(p => isNaN(p))) return 0;
+  return partes.length === 3 ? partes[0]*3600 + partes[1]*60 + partes[2] : (partes[1]!==undefined ? partes[0]*60 + partes[1] : 0);
+}
+function formatSegundos(totalSegs){
+  if(!totalSegs || totalSegs <= 0) return "";
+  const h = Math.floor(totalSegs / 3600);
+  const m = Math.floor((totalSegs % 3600) / 60);
+  const s = totalSegs % 60;
+  const mm = h > 0 ? String(m).padStart(2,"0") : String(m);
+  const ss = String(s).padStart(2,"0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function calcularDuracionTotalAlbum(a){
+  const totalSegs = (a.canciones||[]).reduce((acc,t) => acc + duracionASegundos(t.duracion), 0);
+  return formatSegundos(totalSegs);
+}
+
+function formatFecha(f){
+  if(!f) return "—";
+  const parts = f.split("-");
+  if(parts.length === 3){
+    const meses = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
+    const y = parts[0], m = parseInt(parts[1],10)-1, d = parseInt(parts[2],10);
+    return `${d} ${meses[m]}. ${y}`;
+  }
+  return f;
+}
+function yearOf(f){ if(!f) return "s/f"; return f.split("-")[0]; }
+
+function getCreatedAt(a){
+  if(a.creadoEn) return a.creadoEn;
+  const m = /^a_([a-z0-9]+)_/.exec(a.id||"");
+  if(m){
+    try{ return new Date(parseInt(m[1],36)).toISOString(); }catch(e){  }
+  }
+  return "";
+}
+
+function formatBadgeText(album){
+  const fmt = album.formato || {};
+  switch(fmt.tipo){
+    case "LP": return "LP";
+    case "CD": {
+      const n = parseInt(fmt.numDiscos,10) || 1;
+      return n > 1 ? `${n}×CD` : "CD";
+    }
+    case "SENCILLO_VINILO": return (fmt.rpm ? fmt.rpm+" RPM" : "Sencillo");
+    case "OTRO": return (fmt.nombreOtro || "Otro").toUpperCase().slice(0,10);
+    default: return "—";
+  }
+}
+
+function getCoverSlotKey(formato){
+  const tipo = (formato && formato.tipo) || "LP";
+  if(tipo === "SENCILLO_VINILO") return "portada";
+  if(tipo === "LP" || tipo === "CD" || tipo === "OTRO") return "frontal";
+  return null;
+}
+
+function firstPhoto(album){
+  const formato = album.formato || {tipo:"LP"};
+  const slotDefs = getSlotsForFormat(formato);
+  const stored = album.fotos && album.fotos.slots ? album.fotos.slots : {};
+  const coverKey = getCoverSlotKey(formato);
+  if(coverKey && stored[coverKey] && stored[coverKey].data) return getDisplayPhoto(stored[coverKey]);
+  for(const s of slotDefs){
+    if(stored[s.key] && stored[s.key].data) return getDisplayPhoto(stored[s.key]);
+  }
+  const extra = album.fotos && album.fotos.extra ? album.fotos.extra : [];
+  const firstExtra = extra.find(p => p && p.data);
+  if(firstExtra) return getDisplayPhoto(firstExtra);
+  return null;
+}
+
+function toast(msg, duracionMs = 2600){
+  const root = document.getElementById("toastRoot");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  root.innerHTML = "";
+  root.appendChild(el);
+  setTimeout(()=>{ el.remove(); }, duracionMs);
+}
+
+function toastWithAction(msg, actionLabel, onAction){
+  const root = document.getElementById("toastRoot");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.style.display = "flex";
+  el.style.alignItems = "center";
+  el.style.gap = "14px";
+  const span = document.createElement("span");
+  span.textContent = msg;
+  const btn = document.createElement("button");
+  btn.className = "btn btn-sm btn-ghost";
+  btn.style.color = "var(--amber-bright)";
+  btn.textContent = actionLabel;
+  btn.onclick = () => { onAction(); el.remove(); };
+  el.appendChild(span);
+  el.appendChild(btn);
+  root.innerHTML = "";
+  root.appendChild(el);
+  setTimeout(()=>{ if(el.parentNode) el.remove(); }, 6000);
+}
+
+
+const FORMATOS = {
+  LP: {
+    label: "Long Play (LP)"
+  },
+  CD: {
+    label: "CD",
+    needsNumDiscos: true
+  },
+  SENCILLO_VINILO: {
+    label: "Sencillo en vinilo (45/78 RPM)",
+    needsRpm: true
+  },
+  OTRO: {
+    label: "Otro formato",
+    needsNombreOtro: true
+  }
+};
+
+function getSlotsForFormat(formato){
+  const tipo = formato.tipo;
+
+  if(tipo === "LP"){
+    return [
+      {key:"frontal", label:"Carátula frontal", required:true},
+      {key:"trasera", label:"Carátula trasera", required:false},
+      {key:"ladoA", label:"Lado A", required:false},
+      {key:"ladoB", label:"Lado B", required:false},
+    ];
+  }
+
+  if(tipo === "CD"){
+    const n = Math.min(5, Math.max(1, parseInt(formato.numDiscos || 1, 10)));
+    const slots = [{key:"frontal", label:"Carátula frontal", required:true}];
+    if(n === 1){
+      slots.push({key:"interna", label:"Carátula interna", required:false});
+    } else {
+      slots.push({key:"internaA", label:"Carátula interna A", required:false});
+      slots.push({key:"internaB", label:"Carátula interna B", required:false});
+    }
+    if(n === 1){
+      slots.push({key:"cd", label:"CD", required:false});
+    } else {
+      for(let i=1; i<=n; i++){
+        slots.push({key:`cd${i}`, label:`CD ${i}`, required:false});
+      }
+    }
+    slots.push({key:"trasera", label:"Carátula trasera", required:false});
+    return slots;
+  }
+
+  if(tipo === "SENCILLO_VINILO"){
+    return [
+      {key:"portada", label:"Portada", required:false},
+      {key:"ladoA", label:"Lado A", required:false},
+      {key:"ladoB", label:"Lado B", required:false},
+    ];
+  }
+
+  if(tipo === "OTRO"){
+    return [
+      {key:"frontal", label:"Carátula frontal", required:true},
+    ];
+  }
+
+  return [];
+}
+
+function getTrackSectionOptions(formato){
+  const tipo = formato.tipo;
+  if(tipo === "LP" || tipo === "SENCILLO_VINILO"){
+    return [
+      {value:"A", label:"Lado A"},
+      {value:"B", label:"Lado B"},
+    ];
+  }
+  if(tipo === "CD"){
+    const n = Math.min(5, Math.max(1, parseInt(formato.numDiscos || 1, 10)));
+    if(n <= 1) return null;
+    const opts = [];
+    for(let i=1; i<=n; i++) opts.push({value:String(i), label:`Disco ${i}`});
+    return opts;
+  }
+  return null;
+}
+
+function computeTrackLabels(tracks, sectionOptions){
+  if(!sectionOptions) return tracks.map((_,i) => String(i+1));
+  const counters = {};
+  return tracks.map((t, i) => {
+    const valid = sectionOptions.some(o => o.value === t.seccion);
+    if(!valid) return String(i+1);
+    counters[t.seccion] = (counters[t.seccion] || 0) + 1;
+    const esNumerico = /^[0-9]+$/.test(t.seccion);
+    return esNumerico ? String(counters[t.seccion]) : `${t.seccion}${counters[t.seccion]}`;
+  });
+}
+
+// Aplana la lista de canciones de un álbum: las canciones normales tal
+// cual, y las canciones contenidas dentro de cada mosaico (en vez del
+// registro del mosaico como tal). Se usa para estadísticas de género y
+// detección de artistas invitados, que deben tener en cuenta también lo
+// que hay dentro de los mosaicos.
+function iterAllCanciones(a){
+  const out = [];
+  (a.canciones||[]).forEach(t => {
+    if(t.esMosaico){
+      (t.cancionesMosaico||[]).forEach(m => out.push(m));
+    } else {
+      out.push(t);
+    }
+  });
+  return out;
+}
+
+function computeGenreStats(a){
+  const counts = {};
+  iterAllCanciones(a).forEach(t => {
+    const g = (t.genero||"").trim();
+    if(!g) return;
+    const key = g.toLowerCase();
+    if(!counts[key]) counts[key] = { label: g, count: 0 };
+    counts[key].count++;
+  });
+  return Object.values(counts).sort((x,y) => y.count - x.count);
+}
+
+function getOtherGenres(a){
+  const stats = computeGenreStats(a);
+  const principal = (a.generoPrincipal||"").trim().toLowerCase();
+  return stats.filter(s => s.label.toLowerCase() !== principal).map(s => s.label);
+}
+
+function getGuestArtists(a){
+  const principal = (a.artistaPrincipal||"").trim().toLowerCase();
+  const seen = new Set();
+  const list = [];
+  iterAllCanciones(a).forEach(t => {
+    const v = (t.interprete||"").trim();
+    if(v && v.toLowerCase() !== principal && !seen.has(v.toLowerCase())){
+      seen.add(v.toLowerCase());
+      list.push(v);
+    }
+  });
+  return list;
+}
+
+function getSecondaryArtists(a){
+  const principal = (a.artistaPrincipal||"").trim().toLowerCase();
+  const manual = (a.artistasInvitados||[]).map(v => (v||"").trim()).filter(Boolean);
+  const auto = getGuestArtists(a);
+  const seen = new Set();
+  const list = [];
+  manual.concat(auto).forEach(v => {
+    const key = v.toLowerCase();
+    if(key && key !== principal && !seen.has(key)){
+      seen.add(key);
+      list.push(v);
+    }
+  });
+  return list;
+}
+
+function buildAlbumInfoLine(a, includeAlbum = true){
+  const parts = [];
+  if(a.fechaLanzamiento) parts.push(yearOf(a.fechaLanzamiento));
+  if(includeAlbum) parts.push(a.nombreAlbum || "Sin título");
+  parts.push(a.artistaPrincipal || "Artista desconocido");
+  const secondaries = getSecondaryArtists(a);
+  if(secondaries.length) parts.push(secondaries.join(", "));
+  if(a.artistaAcompanante && a.artistaAcompanante.trim()) parts.push(a.artistaAcompanante.trim());
+  return parts.join(" - ");
+}
+
+
+/* ----------------------------------------------------------------------
+ * ARTISTAS / DISQUERAS / GÉNEROS: listados y sistema de redirección
+ * Estas funciones construyen listados únicos de cada "entidad" a partir
+ * de los álbumes existentes, y permiten filtrar los álbumes donde esa
+ * entidad aparece. `entityLinkHtml` genera un enlace clicable que lleva
+ * a la vista de detalle de esa entidad (openEntityDetail).
+ * ---------------------------------------------------------------------- */
+function norm(s){ return (s||"").trim().toLowerCase(); }
+
+function getAllArtistsFromAlbum(a){
+  const list = [];
+  if(a.artistaPrincipal && a.artistaPrincipal.trim()) list.push(a.artistaPrincipal.trim());
+  getSecondaryArtists(a).forEach(n => list.push(n));
+  return list;
+}
+
+function getAllArtists(){
+  const seen = new Map(); // clave en minúsculas -> nombre a mostrar (primera aparición)
+  albums.forEach(a => {
+    getAllArtistsFromAlbum(a).forEach(n => {
+      const k = norm(n);
+      if(k && !seen.has(k)) seen.set(k, n);
+    });
+  });
+  return Array.from(seen.values()).sort((x,y) => x.localeCompare(y, 'es'));
+}
+
+function getAlbumsForArtist(nombre){
+  const k = norm(nombre);
+  return albums.filter(a => getAllArtistsFromAlbum(a).some(n => norm(n) === k));
+}
+
+function getAlbumsForDisquera(nombre){
+  const k = norm(nombre);
+  return albums.filter(a => norm(a.disquera) === k);
+}
+
+function getAllGenerosDeAlbum(a){
+  const list = [];
+  if(a.generoPrincipal && a.generoPrincipal.trim()) list.push(a.generoPrincipal.trim());
+  getOtherGenres(a).forEach(g => list.push(g));
+  return list;
+}
+
+function getAlbumsForGenero(nombre){
+  const k = norm(nombre);
+  return albums.filter(a => getAllGenerosDeAlbum(a).some(g => norm(g) === k));
+}
+
+// Genera un enlace clicable para un artista, disquera o género que lleva
+// a su vista de detalle. `event.stopPropagation()` evita que, si el
+// enlace está dentro de una tarjeta de álbum clicable, también se abra
+// el detalle del álbum.
+function entityLinkHtml(tipo, valor, extraStyle){
+  if(!valor || !valor.trim()) return escapeHtml(valor || "—");
+  const safe = escapeHtml(valor);
+  const jsVal = valor.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  return `<a href="javascript:void(0)" class="entity-link" style="${extraStyle||''}" onclick="event.stopPropagation(); window.__discApp.openEntityDetail('${tipo}','${jsVal}')">${safe}</a>`;
+}
+
+// Busca un resumen corto de biografía en Wikipedia en español para un
+// artista. Se cachea en `artistBios` para no repetir peticiones. Si la
+// vista de detalle de ese artista sigue abierta cuando llega la
+// respuesta, se vuelve a renderizar para mostrarla.
+async function fetchArtistBio(nombre){
+  const key = norm(nombre);
+  if(!key || artistBios[key]) return;
+  artistBios[key] = { loading: true, texto: "", url: "", error: false };
+  try{
+    const resp = await fetch(`https://es.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(nombre.trim())}`, { headers: { "Accept": "application/json" } });
+    if(!resp.ok) throw new Error("No se encontró la página");
+    const data = await resp.json();
+    artistBios[key] = {
+      loading: false,
+      texto: data.extract || "",
+      url: (data.content_urls && data.content_urls.desktop && data.content_urls.desktop.page) || "",
+      error: !data.extract
+    };
+  } catch(e){
+    artistBios[key] = { loading: false, texto: "", url: "", error: true };
+  }
+  if(entityFilter && entityFilter.tipo === "artista" && norm(entityFilter.valor) === key && currentView === "entidad"){
+    renderEntityDetail();
+  }
+}
+
+function openEntityDetail(tipo, valor){
+  entityFilter = { tipo, valor };
+  currentView = "entidad";
+  if(tipo === "artista") fetchArtistBio(valor);
+  closeDetail();
+  renderMain();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function backToAlbums(){
+  entityFilter = null;
+  currentView = "albums";
+  renderMain();
+}
+
+function backToArtists(){
+  entityFilter = null;
+  currentView = "artistas";
+  renderMain();
+}
+
+function updateViewTabs(){
+  document.querySelectorAll("#viewTabs .view-tab").forEach(btn => {
+    let active = false;
+    if(currentView === "albums" && btn.dataset.view === "albums") active = true;
+    if(currentView === "artistas" && btn.dataset.view === "artistas") active = true;
+    if(currentView === "entidad" && entityFilter && entityFilter.tipo === "artista" && btn.dataset.view === "artistas") active = true;
+    if(currentView === "entidad" && (!entityFilter || entityFilter.tipo !== "artista") && btn.dataset.view === "albums") active = true;
+    btn.classList.toggle("active", active);
+  });
+}
+
+// Enrutador de vistas: decide qué se dibuja dentro de #gridContainer
+// según `currentView`. Todos los puntos del código que antes llamaban a
+// renderGrid() directamente (buscar, ordenar, guardar, eliminar, sync…)
+// ahora llaman a renderMain() para respetar la vista activa.
+function renderMain(){
+  updateViewTabs();
+  if(currentView === "artistas") renderArtistsGrid();
+  else if(currentView === "entidad") renderEntityDetail();
+  else renderGrid();
+}
+
+function renderArtistsGrid(){
+  const container = document.getElementById("gridContainer");
+  const all = getAllArtists();
+  const term = searchTerm.trim().toLowerCase();
+  const names = term ? all.filter(n => n.toLowerCase().includes(term)) : all;
+
+  document.getElementById("countTag").textContent = all.length
+    ? `${names.length} de ${all.length} artista${all.length===1?'':'s'}`
+    : "";
+
+  if(all.length === 0){
+    container.innerHTML = `<div class="empty-state"><h2>Aún no hay artistas</h2><p>Los artistas aparecen automáticamente aquí a medida que añades álbumes y canciones (principales, invitados e intérpretes).</p></div>`;
+    return;
+  }
+  if(names.length === 0){
+    container.innerHTML = `<div class="empty-state"><h2>Sin resultados</h2><p>No hay artistas que coincidan con tu búsqueda.</p></div>`;
+    return;
+  }
+  container.innerHTML = `<div class="entity-grid">${names.map(n => {
+    const jsVal = n.replace(/\\/g,"\\\\").replace(/'/g,"\\'");
+    return `<div class="entity-card" tabindex="0" role="button" onclick="window.__discApp.openEntityDetail('artista','${jsVal}')" onkeypress="if(event.key==='Enter')window.__discApp.openEntityDetail('artista','${jsVal}')">${escapeHtml(n)}</div>`;
+  }).join("")}</div>`;
+}
+
+function renderEntityDetail(){
+  const container = document.getElementById("gridContainer");
+  if(!entityFilter){ renderGrid(); return; }
+  const { tipo, valor } = entityFilter;
+
+  let list, tipoLabel, backFn, backLabel;
+  if(tipo === "artista"){
+    list = getAlbumsForArtist(valor); tipoLabel = "Artista";
+    backFn = "backToArtists"; backLabel = "← Volver a Artistas";
+  } else if(tipo === "disquera"){
+    list = getAlbumsForDisquera(valor); tipoLabel = "Disquera";
+    backFn = "backToAlbums"; backLabel = "← Volver a Álbumes";
+  } else {
+    list = getAlbumsForGenero(valor); tipoLabel = "Género";
+    backFn = "backToAlbums"; backLabel = "← Volver a Álbumes";
+  }
+
+  const term = searchTerm.trim().toLowerCase();
+  if(term){
+    list = list.filter(a =>
+      (a.nombreAlbum||"").toLowerCase().includes(term) ||
+      (a.artistaPrincipal||"").toLowerCase().includes(term) ||
+      yearOf(a.fechaLanzamiento).toLowerCase().includes(term)
+    );
+  }
+  const cmp = {
+    fecha_desc: (a,b) => (b.fechaLanzamiento||"").localeCompare(a.fechaLanzamiento||""),
+    fecha_asc: (a,b) => (a.fechaLanzamiento||"").localeCompare(b.fechaLanzamiento||""),
+    creado_desc: (a,b) => getCreatedAt(b).localeCompare(getCreatedAt(a)),
+    album_asc: (a,b) => (a.nombreAlbum||"").localeCompare(b.nombreAlbum||"", 'es'),
+    artista_asc: (a,b) => (a.artistaPrincipal||"").localeCompare(b.artistaPrincipal||"", 'es'),
+    acompanante_asc: (a,b) => (a.artistaAcompanante||"").localeCompare(b.artistaAcompanante||"", 'es'),
+  }[sortMode] || (()=>0);
+  list = list.slice().sort(cmp);
+
+  document.getElementById("countTag").textContent = `${list.length} álbum${list.length===1?'':'es'}`;
+
+  let bioHtml = "";
+  if(tipo === "artista"){
+    const bio = artistBios[norm(valor)];
+    if(bio && bio.loading){
+      bioHtml = `<div class="artist-bio loading">Buscando biografía en Wikipedia…</div>`;
+    } else if(bio && bio.texto){
+      bioHtml = `<div class="artist-bio">${escapeHtml(bio.texto)}${bio.url ? ` <a href="${bio.url}" target="_blank" rel="noopener" style="color:var(--teal-bright);">Ver en Wikipedia →</a>` : ""}</div>`;
+    } else if(bio && bio.error){
+      bioHtml = `<div class="artist-bio" style="color:var(--text-muted);">No se encontró automáticamente una biografía en Wikipedia para "${escapeHtml(valor)}".</div>`;
+    }
+  }
+
+  container.innerHTML = `
+    <div class="entity-detail-header">
+      <button type="button" class="entity-back" onclick="window.__discApp.${backFn}()">${backLabel}</button>
+      <h2 style="font-family:var(--font-display); color:var(--paper); margin:0 0 4px;">${escapeHtml(valor)}</h2>
+      <div style="color:var(--text-muted); font-size:0.8rem;">${tipoLabel}</div>
+      ${bioHtml}
+    </div>
+    ${list.length
+      ? `<div class="grid" style="margin-top:16px;">${list.map(cardHtml).join("")}</div>`
+      : `<div class="empty-state"><h2>Sin álbumes</h2><p>No se encontraron álbumes para "${escapeHtml(valor)}".</p></div>`}
+  `;
+}
+
+function getFilteredSorted(){
+  let list = albums.slice();
+  const term = searchTerm.trim().toLowerCase();
+  if(term){
+    const matchers = {
+      album: a => (a.nombreAlbum||"").toLowerCase().includes(term),
+      artista: a => (a.artistaPrincipal||"").toLowerCase().includes(term),
+      acompanante: a => (a.artistaAcompanante||"").toLowerCase().includes(term),
+      disquera: a => (a.disquera||"").toLowerCase().includes(term),
+      anio: a => yearOf(a.fechaLanzamiento).toLowerCase().includes(term),
+      formato: a => formatBadgeText(a).toLowerCase().includes(term),
+      cancion: a => (a.canciones||[]).some(t => (t.nombre||"").toLowerCase().includes(term)),
+    };
+    if(searchScope !== "todos" && matchers[searchScope]){
+      list = list.filter(matchers[searchScope]);
+    } else {
+      list = list.filter(a => Object.values(matchers).some(fn => fn(a)));
+    }
+  }
+  const cmp = {
+    fecha_desc: (a,b) => (b.fechaLanzamiento||"").localeCompare(a.fechaLanzamiento||""),
+    fecha_asc: (a,b) => (a.fechaLanzamiento||"").localeCompare(b.fechaLanzamiento||""),
+    creado_desc: (a,b) => getCreatedAt(b).localeCompare(getCreatedAt(a)),
+    album_asc: (a,b) => (a.nombreAlbum||"").localeCompare(b.nombreAlbum||"", 'es'),
+    artista_asc: (a,b) => (a.artistaPrincipal||"").localeCompare(b.artistaPrincipal||"", 'es'),
+    acompanante_asc: (a,b) => (a.artistaAcompanante||"").localeCompare(b.artistaAcompanante||"", 'es'),
+  }[sortMode];
+  list.sort(cmp);
+  return list;
+}
+
+function renderGrid(){
+  const container = document.getElementById("gridContainer");
+  const list = getFilteredSorted();
+  document.getElementById("countTag").textContent = albums.length
+    ? `${list.length} de ${albums.length} álbum${albums.length===1?'':'es'}`
+    : "";
+
+  if(albums.length === 0){
+    container.innerHTML = `
+      <div class="empty-state">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/></svg>
+        <h2>Tu Baúl Musical está vacío</h2>
+        <p>Empieza a construir tu catálogo añadiendo tu primer álbum: fecha de lanzamiento, artista, disquera, portadas y lista de canciones.</p>
+        <button class="btn btn-primary" onclick="window.__discApp.openForm()">+ Añadir mi primer álbum</button>
+      </div>`;
+    return;
+  }
+
+  if(list.length === 0){
+    container.innerHTML = `<div class="empty-state"><h2>Sin resultados</h2><p>No hay álbumes que coincidan con tu búsqueda.</p></div>`;
+    return;
+  }
+
+  container.innerHTML = `<div class="grid">${list.map(cardHtml).join("")}</div>`;
+}
+
+function cardHtml(a){
+  const photo = firstPhoto(a);
+  const coverStyle = photo ? `style="background-image:url('${photo}')"` : "";
+  const noPhotoIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
+  const synced = syncStatus[a.id] === true;
+  return `
+  <div class="card" tabindex="0" role="button" aria-label="${escapeHtml(a.nombreAlbum)}" onclick="window.__discApp.openDetail('${a.id}')" onkeypress="if(event.key==='Enter')window.__discApp.openDetail('${a.id}')">
+    <div class="sleeve">
+      <div class="disc" aria-hidden="true"></div>
+      <div class="cover ${photo?'':'no-photo'}" ${coverStyle}>
+        ${photo ? '' : noPhotoIcon}
+      </div>
+      <div class="format-badge">${formatBadgeText(a)}</div>
+      <div class="year-stamp">${yearOf(a.fechaLanzamiento)}</div>
+      <div class="sync-badge ${synced ? 'synced':'pending'}" title="${synced ? 'Confirmado en el servidor' : 'Aún no se confirma en el servidor (sin conexión o guardando)'}">${synced ? '✓ Sincronizado' : '⏳ No sincronizado'}</div>
+    </div>
+    <div class="card-meta">
+      <h3>${escapeHtml(a.nombreAlbum || "Sin título")}</h3>
+      <div class="artist">${escapeHtml(buildAlbumInfoLine(a, false))}</div>
+    </div>
+  </div>`;
+}
+
+
+/* ----------------------------------------------------------------------
+ * FORMULARIO DE ALTA / EDICIÓN DE ÁLBUM
+ * `formState` es una copia editable del álbum (nuevo o existente) que se
+ * va mutando mientras el usuario llena el formulario; solo se escribe a
+ * Firestore cuando se pulsa "Guardar" (ver `handleGuardar`).
+ * ---------------------------------------------------------------------- */
+let formState = null;       // Álbum que se está creando/editando (borrador en memoria)
+let formSnapshot = null;    // JSON del estado inicial, para detectar cambios sin guardar
+let discogsQuery = "";      // Texto de búsqueda para autocompletar datos vía Discogs
+let discogsResults = [];
+let discogsLoading = false;
+let discogsError = "";
+
+// Plantilla de un álbum vacío / valores por defecto de un registro nuevo.
+function blankAlbum(){
+  return {
+    id: uid(),
+    creadoEn: new Date().toISOString(),
+    fechaLanzamiento: "",
+    nombreAlbum: "",
+    artistaPrincipal: "",
+    esSolista: true,
+    artistaAcompanante: "",
+    artistasInvitados: [],
+    disquera: "",
+    generoPrincipal: "",
+    pais: "",
+    catalogo: { identificador: "", modoSonido: "estereo" },
+    creditosTecnicos: { origenCaratula: "", estadoConservacion: "" },
+    masterAlbumId: "",
+    esSubversion: false,
+    formato: { tipo: "LP", rpm: "45", nombreOtro: "", numDiscos: 1 },
+    fotos: { slots: {}, extra: [] },
+    canciones: [],
+    historial: [],
+    publico: false
+  };
+}
+
+// Devuelve el id de "master release" al que pertenece un álbum: si el
+// álbum mismo es la versión original (no apunta a otro), su propio id
+// hace de identificador de la familia de versiones; si es una versión
+// de otro álbum, se usa el masterAlbumId de ese álbum (o su id si ese
+// otro es a su vez el original). Así se evita anidar cadenas de más de
+// un nivel, igual que "master release" + "versions" en Discogs.
+function resolveMasterId(album){
+  if(!album) return null;
+  if(album.masterAlbumId){
+    const target = albums.find(x => x.id === album.masterAlbumId);
+    if(target) return target.masterAlbumId || target.id;
+  }
+  return album.id;
+}
+
+// Todas las versiones (incluida la propia) que comparten la misma
+// "master release" que `album`, ordenadas por país y luego por fecha.
+function getVersionFamily(album){
+  const masterId = resolveMasterId(album);
+  return albums.filter(a => resolveMasterId(a) === masterId)
+    .sort((a,b) => (a.pais||"").localeCompare(b.pais||"", 'es') || (a.fechaLanzamiento||"").localeCompare(b.fechaLanzamiento||""));
+}
+
+const ESTADOS_CONSERVACION = [
+  {value:"M", label:"Mint (M) — Perfecto, como nuevo"},
+  {value:"NM", label:"Near Mint (NM / M-) — Casi perfecto"},
+  {value:"VGplus", label:"Very Good Plus (VG+) — Leves señales de uso"},
+  {value:"VG", label:"Very Good (VG) — Uso notorio, sin daño grave"},
+  {value:"Gplus", label:"Good Plus (G+) — Desgaste considerable"},
+  {value:"G", label:"Good (G) — Reproducible con defectos audibles"},
+  {value:"Fair", label:"Fair — Muy deteriorado"},
+  {value:"Poor", label:"Poor — Muy dañado"},
+];
+
+function openForm(existingId){
+  const editing = !!existingId;
+  formState = editing ? JSON.parse(JSON.stringify(albums.find(a=>a.id===existingId))) : blankAlbum();
+  if(!formState.formato) formState.formato = { tipo:"LP", rpm:"45", nombreOtro:"", numDiscos:1 };
+  if(!formState.formato.numDiscos) formState.formato.numDiscos = 1;
+  if(!formState.fotos) formState.fotos = { slots:{}, extra:[] };
+  if(!formState.canciones) formState.canciones = [];
+  formState.canciones = formState.canciones.map(t => {
+    if(!Array.isArray(t.compositores)){
+      const legacy = (t.compositor||"").trim();
+      t.compositores = legacy ? [legacy] : [""];
+    }
+    if(typeof t.esMosaico !== "boolean") t.esMosaico = false;
+    if(!Array.isArray(t.cancionesMosaico)) t.cancionesMosaico = [];
+    t.cancionesMosaico = t.cancionesMosaico.map(m => ({
+      nombre: m.nombre || "",
+      interprete: m.interprete || "",
+      genero: m.genero || "",
+      compositores: Array.isArray(m.compositores) ? m.compositores : []
+    }));
+    return t;
+  });
+  if(!formState.artistasInvitados) formState.artistasInvitados = [];
+  if(typeof formState.generoPrincipal !== "string") formState.generoPrincipal = "";
+  if(typeof formState.pais !== "string") formState.pais = "";
+  if(!formState.catalogo) formState.catalogo = { identificador:"", modoSonido:"estereo" };
+  if(!formState.catalogo.modoSonido) formState.catalogo.modoSonido = "estereo";
+  if(!formState.creditosTecnicos) formState.creditosTecnicos = { origenCaratula:"", estadoConservacion:"" };
+  if(typeof formState.masterAlbumId !== "string") formState.masterAlbumId = "";
+  if(typeof formState.esSubversion !== "boolean") formState.esSubversion = false;
+  if(!Array.isArray(formState.historial)) formState.historial = [];
+  formSnapshot = JSON.stringify(formState);
+
+  discogsResults = [];
+  discogsError = "";
+  discogsLoading = false;
+  discogsQuery = [formState.artistaPrincipal, formState.nombreAlbum].filter(s => s && s.trim()).join(" ");
+
+  renderFormModal(editing);
+}
+
+function isFormDirty(){
+  return formState !== null && JSON.stringify(formState) !== formSnapshot;
+}
+
+function requestCloseForm(){
+  if(isFormDirty() && !confirm("Tienes cambios sin guardar. ¿Deseas salir sin guardar?")) return;
+  closeForm();
+}
+
+function renderFormModal(editing){
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `
+  <div class="modal-overlay" id="formOverlay" onclick="if(event.target===this) window.__discApp.requestCloseForm()">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>${editing ? "Editar álbum" : "Añadir álbum"}</h2>
+        <button class="close-x" onclick="window.__discApp.requestCloseForm()">&times;</button>
+      </div>
+      <div class="modal-body" id="formBody"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="window.__discApp.requestCloseForm()">Cancelar</button>
+        <button class="btn btn-primary" id="btnGuardar">Guardar álbum</button>
+      </div>
+    </div>
+  </div>`;
+  document.getElementById("btnGuardar").onclick = handleGuardar;
+  renderFormBody();
+}
+
+function renderFormBody(){
+  const body = document.getElementById("formBody");
+  const f = formState;
+
+  body.innerHTML = `
+    <fieldset class="section" id="discogsSection">
+      <legend>Tomar datos</legend>
+      <div class="discogs-toolbar">
+        <div class="field" style="max-width:160px;">
+          <label for="f_extdb">Base de datos</label>
+          <select id="f_extdb">
+            <option value="discogs">Discogs</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f_extquery">Nombre del disco o artista</label>
+          <input type="text" id="f_extquery" value="${escapeHtml(discogsQuery)}" placeholder="Ej. Rodolfo Aicardi Fiesta en el Barrio">
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" id="btnExtSearch" style="height:41px;">Buscar</button>
+      </div>
+      <details class="discogs-token-toggle">
+        <summary>Token de Discogs (opcional, evita límites de peticiones)</summary>
+        <div class="field" style="margin-top:8px;">
+          <input type="text" id="f_extToken" value="${escapeHtml(getDiscogsToken())}" placeholder="Pega aquí tu Personal Access Token">
+          <div class="hint">Se genera gratis en discogs.com → Configuración → Desarrolladores → Generate new token. Se guarda solo en este navegador.</div>
+        </div>
+      </details>
+      <div id="discogsResults"></div>
+    </fieldset>
+
+    <fieldset class="section">
+      <legend>Datos de catalogación</legend>
+      <div class="row2">
+        <div class="field">
+          <label for="f_fecha">Fecha de lanzamiento</label>
+          <input type="date" id="f_fecha" value="${escapeHtml(f.fechaLanzamiento)}">
+        </div>
+        <div class="field">
+          <label for="f_album">Nombre del álbum</label>
+          <input type="text" id="f_album" value="${escapeHtml(f.nombreAlbum)}" placeholder="Ej. Fiesta en el Barrio">
+        </div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="f_artista">Artista principal</label>
+          <input type="text" id="f_artista" value="${escapeHtml(f.artistaPrincipal)}" placeholder="Ej. Rodolfo Aicardi">
+          <div class="hint">Escribe siempre el nombre artístico completo tal como aparece en la carátula. Tu catálogo lo guarda íntegro, sin depender de cómo otras plataformas (o buscadores) lo simplifiquen o indexen.</div>
+        </div>
+        <div class="field">
+          <label for="f_disquera">Disquera de producción</label>
+          <input type="text" id="f_disquera" value="${escapeHtml(f.disquera)}" placeholder="Ej. Discos Fuentes">
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="f_solista" ${f.esSolista ? "checked":""}>
+        <label for="f_solista">Es un artista solista (sin acompañamiento musical)</label>
+      </div>
+      <div class="field" id="wrap_acompanante" style="${f.esSolista ? 'display:none;':''}">
+        <label for="f_acompanante">Acompañamiento musical</label>
+        <input type="text" id="f_acompanante" value="${escapeHtml(f.artistaAcompanante)}" placeholder="Ej. Los Hispanos">
+      </div>
+      <div class="field" id="wrap_acompanantes_detectados" style="display:none;">
+        <label>Artistas acompañantes</label>
+        <div id="acompanantesDetectados" style="background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px; color:var(--amber-bright); font-size:0.88rem;"></div>
+        <div class="hint">Se completa sola según lo que escribas en "Intérprete" en cada pista (no se edita aquí directamente).</div>
+      </div>
+      <div class="field" id="wrap_invitados">
+        <label>Artistas invitados</label>
+        <div id="invitadosList"></div>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnAddInvitado">+ Añadir artista invitado</button>
+        <div class="hint">Nombre de otro cantante que participa en el álbum. Puedes añadir varios campos; los que queden vacíos no se guardarán.</div>
+      </div>
+      <div class="row2">
+        <div class="field">
+          <label for="f_generoPrincipal">Género principal</label>
+          <input type="text" id="f_generoPrincipal" value="${escapeHtml(f.generoPrincipal)}" placeholder="Ej. Cumbia">
+          <div class="hint" id="generoSugerido" style="display:none;"></div>
+        </div>
+        <div class="field" id="wrap_otros_generos" style="display:none;">
+          <label>Otros géneros</label>
+          <div id="otrosGenerosDetectados" style="background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:10px 12px; color:var(--amber-bright); font-size:0.88rem;"></div>
+          <div class="hint">Se completa sola según el "Género" que escribas en cada canción.</div>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset class="section">
+      <legend>País y versión (master release)</legend>
+      <div class="row2">
+        <div class="field">
+          <label for="f_pais">País de esta edición/prensaje</label>
+          <input type="text" id="f_pais" value="${escapeHtml(f.pais)}" placeholder="Ej. Colombia, Venezuela, Estados Unidos…">
+        </div>
+        <div class="field">
+          <label for="f_versionDe">¿Es una versión/prensaje de otro álbum ya catalogado?</label>
+          <select id="f_versionDe">
+            <option value="">No — este es un álbum independiente</option>
+            ${albums.filter(a=>a.id!==f.id).map(a => `<option value="${a.id}" ${f.masterAlbumId===a.id?"selected":""}>${escapeHtml(a.nombreAlbum)} — ${escapeHtml(a.artistaPrincipal||"")}${a.pais?` (${escapeHtml(a.pais)})`:""}</option>`).join("")}
+          </select>
+          <div class="hint">Vincula esta ficha a otra ya existente para agruparlas como distintas versiones (por país u otra causa) del mismo álbum, igual que una "master release" en Discogs.</div>
+        </div>
+      </div>
+      <div class="checkbox-row" id="wrap_subversion" style="${f.masterAlbumId ? '' : 'display:none;'}">
+        <input type="checkbox" id="f_esSubversion" ${f.esSubversion ? "checked":""}>
+        <label for="f_esSubversion">Es una subversión (no se llama exactamente igual al álbum vinculado, pero es una variante del mismo)</label>
+      </div>
+      <div class="hint" id="hint_versionNombre" style="${f.masterAlbumId ? '' : 'display:none;'} margin-top:-8px; margin-bottom:16px;">Si no marcas la casilla, el nombre del álbum debe coincidir con el del álbum vinculado; márcala si esta ficha es, por ejemplo, una versión recopilatoria o parcial.</div>
+    </fieldset>
+
+    <fieldset class="section">
+      <legend>Formato y fotografías</legend>
+      <div class="format-tabs" id="formatTabs">
+        ${Object.keys(FORMATOS).map(k => `<button type="button" class="format-tab ${f.formato.tipo===k?'active':''}" data-fmt="${k}">${FORMATOS[k].label}</button>`).join("")}
+      </div>
+      <div id="formatExtras"></div>
+      <div id="catalogoFields"></div>
+      <div class="photo-slots" id="photoSlots"></div>
+      <div class="field" style="margin-top:6px;">
+        <label>Fotos adicionales (cantidad ilimitada)</label>
+        <div class="extra-photos-list" id="extraPhotosList"></div>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnAddExtraPhoto" style="margin-top:8px;">+ Añadir otra foto</button>
+      </div>
+    </fieldset>
+
+    <fieldset class="section">
+      <legend>Créditos técnicos de la carátula</legend>
+      <div class="row2">
+        <div class="field">
+          <label for="f_origenCaratula">Origen de las imágenes de la carátula</label>
+          <select id="f_origenCaratula">
+            <option value="">Sin especificar</option>
+            <option value="remasterizada" ${f.creditosTecnicos.origenCaratula==="remasterizada"?"selected":""}>Remasterizada/restaurada digitalmente</option>
+            <option value="escaneada" ${f.creditosTecnicos.origenCaratula==="escaneada"?"selected":""}>Tomada directamente del disco físico (escaneo/foto)</option>
+          </select>
+        </div>
+        <div class="field" id="wrap_estadoConservacion" style="${f.creditosTecnicos.origenCaratula==="escaneada" ? '' : 'display:none;'}">
+          <label for="f_estadoConservacion">Estado de conservación del disco físico</label>
+          <select id="f_estadoConservacion">
+            <option value="">Sin especificar</option>
+            ${ESTADOS_CONSERVACION.map(e => `<option value="${e.value}" ${f.creditosTecnicos.estadoConservacion===e.value?"selected":""}>${escapeHtml(e.label)}</option>`).join("")}
+          </select>
+          <div class="hint">Escala tipo Goldmine, la misma que usa Discogs para calificar el estado físico de los discos.</div>
+        </div>
+      </div>
+    </fieldset>
+
+    <fieldset class="section">
+      <legend>Lista de canciones</legend>
+      <div id="trackList"></div>
+      <button type="button" class="btn btn-sm btn-ghost" id="btnAddTrack">+ Añadir canción</button>
+    </fieldset>
+  `;
+
+  document.getElementById("f_extquery").oninput = e => { discogsQuery = e.target.value; };
+  document.getElementById("f_extquery").onkeydown = e => { if(e.key === "Enter"){ e.preventDefault(); runDiscogsSearch(); } };
+  document.getElementById("f_extToken").onchange = e => { setDiscogsToken(e.target.value.trim()); };
+  document.getElementById("btnExtSearch").onclick = runDiscogsSearch;
+  renderDiscogsResults();
+
+  document.getElementById("f_fecha").oninput = e => formState.fechaLanzamiento = e.target.value;
+  document.getElementById("f_album").oninput = e => formState.nombreAlbum = e.target.value;
+  document.getElementById("f_artista").oninput = e => { formState.artistaPrincipal = e.target.value; updateGuestArtistsDisplay(); };
+  document.getElementById("f_disquera").oninput = e => formState.disquera = e.target.value;
+  document.getElementById("f_solista").onchange = e => {
+    formState.esSolista = e.target.checked;
+    document.getElementById("wrap_acompanante").style.display = e.target.checked ? "none":"";
+    if(e.target.checked) formState.artistaAcompanante = "";
+  };
+  const accompEl = document.getElementById("f_acompanante");
+  if(accompEl) accompEl.oninput = e => formState.artistaAcompanante = e.target.value;
+  document.getElementById("f_generoPrincipal").oninput = e => { formState.generoPrincipal = e.target.value; updateGenerosDisplay(); };
+
+  document.getElementById("f_pais").oninput = e => formState.pais = e.target.value;
+  document.getElementById("f_versionDe").onchange = e => {
+    formState.masterAlbumId = e.target.value;
+    document.getElementById("wrap_subversion").style.display = e.target.value ? "" : "none";
+    document.getElementById("hint_versionNombre").style.display = e.target.value ? "" : "none";
+    if(!e.target.value) formState.esSubversion = false;
+  };
+  document.getElementById("f_esSubversion").onchange = e => formState.esSubversion = e.target.checked;
+
+  document.getElementById("f_origenCaratula").onchange = e => {
+    formState.creditosTecnicos.origenCaratula = e.target.value;
+    document.getElementById("wrap_estadoConservacion").style.display = e.target.value === "escaneada" ? "" : "none";
+    if(e.target.value !== "escaneada") formState.creditosTecnicos.estadoConservacion = "";
+  };
+  const estConsEl = document.getElementById("f_estadoConservacion");
+  if(estConsEl) estConsEl.onchange = e => formState.creditosTecnicos.estadoConservacion = e.target.value;
+
+  document.querySelectorAll("#formatTabs .format-tab").forEach(btn=>{
+    btn.onclick = () => {
+      formState.formato.tipo = btn.dataset.fmt;
+      formState.formato.numDiscos = 1;
+      formState.fotos.slots = {}; 
+      renderFormBody();
+    };
+  });
+
+  renderFormatExtras();
+  renderCatalogoFields();
+  renderPhotoSlots();
+  renderExtraPhotos();
+  renderTrackList();
+  renderInvitadosList();
+  updateGenerosDisplay();
+
+  document.getElementById("btnAddInvitado").onclick = () => {
+    formState.artistasInvitados.push("");
+    renderInvitadosList();
+  };
+  document.getElementById("btnAddExtraPhoto").onclick = () => {
+    formState.fotos.extra.push({ label:"", data:null });
+    renderExtraPhotos();
+  };
+  document.getElementById("btnAddTrack").onclick = () => {
+    formState.canciones.push({ nombre:"", interprete:"", agrupacionAcompanante:"", compositores:[""], arreglista:"", genero:"", seccion:"", duracion:"", esMosaico:false, cancionesMosaico:[] });
+    renderTrackList();
+  };
+}
+
+function renderFormatExtras(){
+  const wrap = document.getElementById("formatExtras");
+  const cfg = FORMATOS[formState.formato.tipo];
+  let html = "";
+  if(cfg.needsRpm){
+    html += `<div class="field" style="max-width:220px;">
+      <label>Velocidad</label>
+      <select id="f_rpm">
+        <option value="45" ${formState.formato.rpm==="45"?"selected":""}>45 RPM</option>
+        <option value="78" ${formState.formato.rpm==="78"?"selected":""}>78 RPM</option>
+      </select>
+    </div>`;
+  }
+  if(cfg.needsNombreOtro){
+    html += `<div class="field">
+      <label>Nombre del formato</label>
+      <input type="text" id="f_nombreOtro" value="${escapeHtml(formState.formato.nombreOtro)}" placeholder="Ej. Casete, 8 pistas, acetato…">
+    </div>`;
+  }
+  if(cfg.needsNumDiscos){
+    const n = formState.formato.numDiscos || 1;
+    html += `<div class="field" style="max-width:220px;">
+      <label>Cantidad de discos</label>
+      <select id="f_numDiscos">
+        ${[1,2,3,4,5].map(v => `<option value="${v}" ${n===v?"selected":""}>${v} disco${v>1?'s':''}</option>`).join("")}
+      </select>
+      <div class="hint">Define cuántas carátulas internas y fotos de CD se piden abajo.</div>
+    </div>`;
+  }
+  wrap.innerHTML = html;
+  if(cfg.needsRpm){
+    document.getElementById("f_rpm").onchange = e => formState.formato.rpm = e.target.value;
+  }
+  if(cfg.needsNombreOtro){
+    document.getElementById("f_nombreOtro").oninput = e => formState.formato.nombreOtro = e.target.value;
+  }
+  if(cfg.needsNumDiscos){
+    document.getElementById("f_numDiscos").onchange = e => {
+      formState.formato.numDiscos = parseInt(e.target.value, 10);
+      formState.fotos.slots = {};
+      renderPhotoSlots();
+      renderTrackList();
+    };
+  }
+}
+
+// Número/identificador de catálogo de la disquera. Cambia de forma
+// según el formato: en LP se pide si la edición es Estéreo o Monofónica
+// además del identificador; en CD (y otros formatos) solo el número de
+// catálogo tal como aparece impreso.
+function renderCatalogoFields(){
+  const wrap = document.getElementById("catalogoFields");
+  if(!wrap) return;
+  const tipo = formState.formato.tipo;
+  const cat = formState.catalogo;
+  if(tipo === "LP" || tipo === "SENCILLO_VINILO"){
+    wrap.innerHTML = `
+    <div class="row2">
+      <div class="field" style="max-width:220px;">
+        <label for="f_modoSonido">Tipo de grabación</label>
+        <select id="f_modoSonido">
+          <option value="estereo" ${cat.modoSonido!=="mono"?"selected":""}>Estéreo</option>
+          <option value="mono" ${cat.modoSonido==="mono"?"selected":""}>Monofónico</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="f_catId">Número de catálogo (identificador)</label>
+        <input type="text" id="f_catId" value="${escapeHtml(cat.identificador)}" placeholder="Ej. DFL-1234">
+      </div>
+    </div>`;
+    document.getElementById("f_modoSonido").onchange = e => formState.catalogo.modoSonido = e.target.value;
+    document.getElementById("f_catId").oninput = e => formState.catalogo.identificador = e.target.value;
+  } else {
+    wrap.innerHTML = `
+    <div class="field" style="max-width:320px;">
+      <label for="f_catId">Número de catálogo</label>
+      <input type="text" id="f_catId" value="${escapeHtml(cat.identificador)}" placeholder="Ej. 8.30219 Z">
+    </div>`;
+    document.getElementById("f_catId").oninput = e => formState.catalogo.identificador = e.target.value;
+  }
+}
+
+const emptyPhotoIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>`;
+
+function renderPhotoSlots(){
+  const wrap = document.getElementById("photoSlots");
+  const slots = getSlotsForFormat(formState.formato);
+  wrap.innerHTML = slots.map(s => {
+    const stored = formState.fotos.slots[s.key];
+    const preview = stored && stored.data ? `style="background-image:url('${getDisplayPhoto(stored)}')"` : "";
+    return `
+    <div class="photo-slot">
+      <div class="slot-label ${s.required?'required':''}">${s.label}</div>
+      <div class="photo-preview" ${preview}>${stored && stored.data ? '' : emptyPhotoIcon}</div>
+      <div class="slot-actions">
+        <label class="btn btn-sm btn-ghost">
+          Subir
+          <input type="file" accept="image/*" data-slotkey="${s.key}">
+        </label>
+        ${stored && stored.data ? `<button type="button" class="btn btn-sm btn-danger" data-remove-slot="${s.key}">Quitar</button>`:""}
+      </div>
+      <div class="upload-status" data-slotstatus="${s.key}"></div>
+    </div>`;
+  }).join("");
+
+  wrap.querySelectorAll("input[type=file]").forEach(inp => {
+    inp.onchange = async (e) => {
+      const file = e.target.files[0];
+      if(!file) return;
+      const statusEl = wrap.querySelector(`[data-slotstatus="${inp.dataset.slotkey}"]`);
+      if(statusEl){ statusEl.textContent = "Subiendo…"; statusEl.className = "upload-status uploading"; }
+      try{
+        const rawDataUrl = await fileToDataUrl(file);
+        const dataUrl = await comprimirFotoCompleta(rawDataUrl); 
+        const thumb = await generateThumbnail(rawDataUrl); 
+        formState.fotos.slots[inp.dataset.slotkey] = { data: dataUrl, thumb };
+        renderPhotoSlots();
+        toast("Foto subida correctamente.");
+      }catch(err){
+        console.error(err);
+        if(statusEl){ statusEl.textContent = "Error al subir la foto"; statusEl.className = "upload-status error"; }
+        toast("No se pudo procesar esa foto. Intenta con otra imagen.");
+      }
+    };
+  });
+  wrap.querySelectorAll("[data-remove-slot]").forEach(btn => {
+    btn.onclick = () => {
+      delete formState.fotos.slots[btn.dataset.removeSlot];
+      renderPhotoSlots();
+    };
+  });
+}
+
+function renderExtraPhotos(){
+  const wrap = document.getElementById("extraPhotosList");
+  const extra = formState.fotos.extra;
+  if(extra.length === 0){ wrap.innerHTML = ""; return; }
+  wrap.innerHTML = extra.map((p, i) => {
+    const preview = p.data ? `style="background-image:url('${getDisplayPhoto(p)}')"` : "";
+    return `
+    <div class="extra-photo-item">
+      <div class="photo-preview" ${preview}>${p.data ? '' : emptyPhotoIcon}</div>
+      <label class="btn btn-sm btn-ghost" style="width:100%; justify-content:center;">
+        Subir
+        <input type="file" accept="image/*" data-extraidx="${i}" style="display:none">
+      </label>
+      <div class="upload-status" data-extrastatus="${i}"></div>
+      <input type="text" placeholder="Etiqueta (opcional)" value="${escapeHtml(p.label)}" data-extralabel="${i}">
+      <button type="button" class="btn btn-sm btn-danger" style="width:100%; margin-top:6px;" data-removeextra="${i}">Quitar foto</button>
+    </div>`;
+  }).join("");
+
+  wrap.querySelectorAll("input[type=file]").forEach(inp => {
+    inp.onchange = async (e) => {
+      const file = e.target.files[0];
+      if(!file) return;
+      const idx = parseInt(inp.dataset.extraidx,10);
+      const statusEl = wrap.querySelector(`[data-extrastatus="${idx}"]`);
+      if(statusEl){ statusEl.textContent = "Subiendo…"; statusEl.className = "upload-status uploading"; }
+      try{
+        const rawDataUrl = await fileToDataUrl(file);
+        const dataUrl = await comprimirFotoCompleta(rawDataUrl); 
+        const thumb = await generateThumbnail(rawDataUrl); 
+        formState.fotos.extra[idx].data = dataUrl;
+        formState.fotos.extra[idx].thumb = thumb;
+        renderExtraPhotos();
+        toast("Foto subida correctamente.");
+      }catch(err){
+        console.error(err);
+        if(statusEl){ statusEl.textContent = "Error al subir la foto"; statusEl.className = "upload-status error"; }
+        toast("No se pudo procesar esa foto. Intenta con otra imagen.");
+      }
+    };
+  });
+  wrap.querySelectorAll("[data-extralabel]").forEach(inp => {
+    inp.oninput = e => { formState.fotos.extra[parseInt(inp.dataset.extralabel,10)].label = e.target.value; };
+  });
+  wrap.querySelectorAll("[data-removeextra]").forEach(btn => {
+    btn.onclick = () => {
+      formState.fotos.extra.splice(parseInt(btn.dataset.removeextra,10), 1);
+      renderExtraPhotos();
+    };
+  });
+}
+
+function renderInvitadosList(){
+  const wrap = document.getElementById("invitadosList");
+  if(!wrap) return;
+  const list = formState.artistasInvitados;
+  if(list.length === 0){ wrap.innerHTML = ""; return; }
+  wrap.innerHTML = list.map((v, i) => `
+    <div class="invitado-row">
+      <input type="text" value="${escapeHtml(v)}" placeholder="Ej. Alfredo Gutiérrez" data-invidx="${i}">
+      <button type="button" class="btn btn-sm btn-danger" data-removeinv="${i}">✕</button>
+    </div>`).join("");
+  wrap.querySelectorAll("input[data-invidx]").forEach(inp => {
+    inp.oninput = e => { formState.artistasInvitados[parseInt(inp.dataset.invidx,10)] = e.target.value; };
+  });
+  wrap.querySelectorAll("[data-removeinv]").forEach(btn => {
+    btn.onclick = () => {
+      formState.artistasInvitados.splice(parseInt(btn.dataset.removeinv,10), 1);
+      renderInvitadosList();
+    };
+  });
+}
+
+function reorderCancionesBySeccion(sectionOptions){
+  if(!sectionOptions) return;
+  const order = sectionOptions.map(o => o.value);
+  const withIndex = formState.canciones.map((t, idx) => ({ t, idx }));
+  withIndex.sort((a, b) => {
+    const ai = order.indexOf(a.t.seccion);
+    const bi = order.indexOf(b.t.seccion);
+    const aKey = ai === -1 ? order.length : ai;
+    const bKey = bi === -1 ? order.length : bi;
+    if(aKey !== bKey) return aKey - bKey;
+    return a.idx - b.idx; 
+  });
+  formState.canciones = withIndex.map(x => x.t);
+
+  const labels = computeTrackLabels(formState.canciones, sectionOptions);
+  const seen = new Set();
+  let duplicado = null;
+  formState.canciones.forEach((t, idx) => {
+    if(!sectionOptions.some(o => o.value === t.seccion)) return;
+    const key = `${t.seccion}::${labels[idx]}`;
+    if(seen.has(key) && !duplicado) duplicado = labels[idx];
+    seen.add(key);
+  });
+  if(duplicado){
+    toast(`Aviso: quedaron dos pistas con el número ${duplicado} en la misma sección.`);
+  }
+}
+
+function updateGuestArtistsDisplay(){
+  const wrap = document.getElementById("wrap_acompanantes_detectados");
+  const box = document.getElementById("acompanantesDetectados");
+  if(!wrap || !box) return; 
+  const guests = getGuestArtists(formState);
+  if(guests.length){
+    box.textContent = guests.join(", ");
+    wrap.style.display = "";
+  } else {
+    wrap.style.display = "none";
+  }
+}
+
+function updateGenerosDisplay(){
+  const principalInput = document.getElementById("f_generoPrincipal");
+  const sugerido = document.getElementById("generoSugerido");
+  const wrapOtros = document.getElementById("wrap_otros_generos");
+  const boxOtros = document.getElementById("otrosGenerosDetectados");
+  if(!principalInput || !sugerido || !wrapOtros || !boxOtros) return; 
+
+  const stats = computeGenreStats(formState);
+  const top = stats[0];
+
+  if(top && !formState.generoPrincipal.trim()){
+    formState.generoPrincipal = top.label;
+    principalInput.value = top.label;
+  }
+
+  if(top && top.label.toLowerCase() !== (formState.generoPrincipal||"").trim().toLowerCase()){
+    sugerido.innerHTML = `Más repetido en tus canciones: <strong>${escapeHtml(top.label)}</strong> (${top.count}). `;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-sm btn-ghost";
+    btn.style.cssText = "padding:2px 8px; font-size:0.68rem;";
+    btn.textContent = "Usar este";
+    btn.onclick = () => {
+      formState.generoPrincipal = top.label;
+      principalInput.value = top.label;
+      updateGenerosDisplay();
+    };
+    sugerido.appendChild(btn);
+    sugerido.style.display = "";
+  } else {
+    sugerido.style.display = "none";
+  }
+
+  const otros = getOtherGenres(formState);
+  if(otros.length){
+    boxOtros.textContent = otros.join(", ");
+    wrapOtros.style.display = "";
+  } else {
+    wrapOtros.style.display = "none";
+  }
+}
+
+function renderTrackList(){
+  const wrap = document.getElementById("trackList");
+  const sectionOptions = getTrackSectionOptions(formState.formato);
+  reorderCancionesBySeccion(sectionOptions);
+  const tracks = formState.canciones;
+  const labels = computeTrackLabels(tracks, sectionOptions);
+
+  if(tracks.length === 0){
+    wrap.innerHTML = `<p style="color:var(--text-muted); font-size:0.85rem; margin:0 0 12px;">Aún no has añadido canciones.</p>`;
+  } else {
+    wrap.innerHTML = tracks.map((t, i) => {
+      const esMosaico = !!t.esMosaico;
+      const mosaicoSongs = t.cancionesMosaico || [];
+      return `
+      <div class="track-row">
+        <div class="track-num">${labels[i]}</div>
+        <div class="track-fields">
+          <input type="text" class="track-name" placeholder="${esMosaico ? 'Nombre del mosaico (ej. Mosaico Colombia)' : 'Nombre de la canción'}" value="${escapeHtml(t.nombre)}" data-tf="nombre" data-ti="${i}">
+          <label class="mosaico-toggle"><input type="checkbox" data-tmosaico="${i}" ${esMosaico?"checked":""}> Marcar como mosaico</label>
+          ${esMosaico ? `
+          <div class="track-small">
+            <input type="text" placeholder="Acompañamiento musical" value="${escapeHtml(t.agrupacionAcompanante)}" data-tf="agrupacionAcompanante" data-ti="${i}">
+            <input type="text" placeholder="Duración total del mosaico (mm:ss)" value="${escapeHtml(t.duracion||"")}" data-tf="duracion" data-ti="${i}" style="max-width:170px;">
+          </div>` : `
+          <div class="track-compositores">
+            ${(t.compositores||[]).map((c, ci) => `
+            <div class="track-compositor-row">
+              <input type="text" placeholder="Compositor" value="${escapeHtml(c)}" data-compti="${i}" data-compidx="${ci}">
+              <button type="button" class="btn btn-sm btn-danger" data-compremove="${i}:${ci}">✕</button>
+            </div>`).join("")}
+            <button type="button" class="btn btn-sm btn-ghost btn-addcomp" data-compadd="${i}">+ Añadir compositor</button>
+          </div>
+          <div class="track-small">
+            <input type="text" placeholder="Arreglista" value="${escapeHtml(t.arreglista)}" data-tf="arreglista" data-ti="${i}">
+            <input type="text" placeholder="Género" value="${escapeHtml(t.genero)}" data-tf="genero" data-ti="${i}">
+            <input type="text" placeholder="Duración (mm:ss)" value="${escapeHtml(t.duracion||"")}" data-tf="duracion" data-ti="${i}" style="max-width:110px;">
+          </div>`}
+          ${sectionOptions ? `
+          <select data-tsection="${i}" style="background:var(--bg-elev); border:1px solid var(--border); color:var(--amber-bright); padding:6px 8px; border-radius:6px; font-size:0.78rem;">
+            <option value="">Sin asignar</option>
+            ${sectionOptions.map(o => `<option value="${o.value}" ${t.seccion===o.value?"selected":""}>${escapeHtml(o.label)}</option>`).join("")}
+          </select>` : ""}
+        </div>
+        ${esMosaico ? `
+        <div class="mosaico-box">
+          ${mosaicoSongs.map((m, mi) => `
+          <div class="mosaico-song-row">
+            <input type="text" class="m-nombre" placeholder="Nombre de la canción" value="${escapeHtml(m.nombre)}" data-mf="nombre" data-mti="${i}" data-mi="${mi}">
+            <input type="text" class="m-interprete" placeholder="Intérprete" value="${escapeHtml(m.interprete)}" data-mf="interprete" data-mti="${i}" data-mi="${mi}">
+            <input type="text" class="m-genero" placeholder="Género" value="${escapeHtml(m.genero)}" data-mf="genero" data-mti="${i}" data-mi="${mi}">
+            <input type="text" placeholder="Compositor(es), separados por coma" value="${escapeHtml((m.compositores||[]).join(", "))}" data-mf="compositoresTexto" data-mti="${i}" data-mi="${mi}" style="flex:1 1 180px;">
+            <button type="button" class="btn btn-sm btn-danger" data-mremove="${i}:${mi}">✕</button>
+          </div>`).join("")}
+          <button type="button" class="btn btn-sm btn-ghost" data-maddsong="${i}">+ Añadir canción del mosaico</button>
+        </div>` : `
+        <div class="track-fields">
+          <input type="text" class="track-accomp" placeholder="Intérprete" value="${escapeHtml(t.interprete)}" data-tf="interprete" data-ti="${i}">
+          <input type="text" class="track-accomp" placeholder="Acompañamiento musical" value="${escapeHtml(t.agrupacionAcompanante)}" data-tf="agrupacionAcompanante" data-ti="${i}">
+        </div>`}
+        <div class="track-actions">
+          <button type="button" class="btn btn-sm btn-ghost" data-tmoveup="${i}" ${i===0?"disabled":""}>↑</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-tmovedown="${i}" ${i===tracks.length-1?"disabled":""}>↓</button>
+          <button type="button" class="btn btn-sm btn-danger" data-tremove="${i}">✕</button>
+        </div>
+      </div>
+    `;
+    }).join("");
+  }
+
+  wrap.querySelectorAll("input[data-tf]").forEach(inp => {
+    inp.oninput = e => {
+      const i = parseInt(inp.dataset.ti,10);
+      formState.canciones[i][inp.dataset.tf] = e.target.value;
+      if(inp.dataset.tf === "interprete") updateGuestArtistsDisplay();
+      if(inp.dataset.tf === "genero") updateGenerosDisplay();
+    };
+    if(inp.dataset.tf === "duracion"){
+      inp.onblur = e => {
+        const i = parseInt(inp.dataset.ti,10);
+        const normalizado = normalizarDuracion(e.target.value);
+        formState.canciones[i].duracion = normalizado;
+        e.target.value = normalizado;
+      };
+    }
+  });
+  wrap.querySelectorAll("input[data-tmosaico]").forEach(inp => {
+    inp.onchange = e => {
+      const i = parseInt(inp.dataset.tmosaico,10);
+      const t = formState.canciones[i];
+      t.esMosaico = e.target.checked;
+      if(t.esMosaico){
+        if(!Array.isArray(t.cancionesMosaico)) t.cancionesMosaico = [];
+        if(t.cancionesMosaico.length === 0) t.cancionesMosaico.push({ nombre:"", interprete:"", genero:"", compositores:[] });
+      }
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("[data-maddsong]").forEach(btn => {
+    btn.onclick = () => {
+      const i = parseInt(btn.dataset.maddsong,10);
+      formState.canciones[i].cancionesMosaico.push({ nombre:"", interprete:"", genero:"", compositores:[] });
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("[data-mremove]").forEach(btn => {
+    btn.onclick = () => {
+      const [ti, mi] = btn.dataset.mremove.split(":").map(Number);
+      formState.canciones[ti].cancionesMosaico.splice(mi, 1);
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("input[data-mf]").forEach(inp => {
+    inp.oninput = e => {
+      const ti = parseInt(inp.dataset.mti,10);
+      const mi = parseInt(inp.dataset.mi,10);
+      const field = inp.dataset.mf;
+      const song = formState.canciones[ti].cancionesMosaico[mi];
+      if(field === "compositoresTexto"){
+        song.compositores = e.target.value.split(",").map(s => s.trim()).filter(Boolean);
+      } else {
+        song[field] = e.target.value;
+      }
+      if(field === "interprete") updateGuestArtistsDisplay();
+      if(field === "genero") updateGenerosDisplay();
+    };
+  });
+  wrap.querySelectorAll("input[data-compti]").forEach(inp => {
+    inp.oninput = e => {
+      const ti = parseInt(inp.dataset.compti,10);
+      const ci = parseInt(inp.dataset.compidx,10);
+      formState.canciones[ti].compositores[ci] = e.target.value;
+    };
+  });
+  wrap.querySelectorAll("[data-compadd]").forEach(btn => {
+    btn.onclick = () => {
+      const ti = parseInt(btn.dataset.compadd,10);
+      if(!Array.isArray(formState.canciones[ti].compositores)) formState.canciones[ti].compositores = [];
+      formState.canciones[ti].compositores.push("");
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("[data-compremove]").forEach(btn => {
+    btn.onclick = () => {
+      const [ti, ci] = btn.dataset.compremove.split(":").map(Number);
+      formState.canciones[ti].compositores.splice(ci, 1);
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("select[data-tsection]").forEach(sel => {
+    sel.onchange = e => {
+      const i = parseInt(sel.dataset.tsection,10);
+      formState.canciones[i].seccion = e.target.value;
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("[data-tremove]").forEach(btn => {
+    btn.onclick = () => { formState.canciones.splice(parseInt(btn.dataset.tremove,10),1); renderTrackList(); };
+  });
+  wrap.querySelectorAll("[data-tmoveup]").forEach(btn => {
+    btn.onclick = () => {
+      const i = parseInt(btn.dataset.tmoveup,10);
+      [formState.canciones[i-1], formState.canciones[i]] = [formState.canciones[i], formState.canciones[i-1]];
+      renderTrackList();
+    };
+  });
+  wrap.querySelectorAll("[data-tmovedown]").forEach(btn => {
+    btn.onclick = () => {
+      const i = parseInt(btn.dataset.tmovedown,10);
+      [formState.canciones[i+1], formState.canciones[i]] = [formState.canciones[i], formState.canciones[i+1]];
+      renderTrackList();
+    };
+  });
+
+  updateGuestArtistsDisplay();
+  updateGenerosDisplay();
+}
+
+// Compara el álbum tal como estaba al abrir el formulario (formSnapshot)
+// contra el estado final `f`, y añade una entrada de solo lectura al
+// historial de cambios con un resumen de qué campos cambiaron. No
+// registra el contenido exacto de cada cambio, solo cuáles secciones
+// se tocaron, para mantenerlo simple y legible.
+const CAMPOS_HISTORIAL = [
+  ["nombreAlbum","Nombre del álbum"], ["artistaPrincipal","Artista principal"],
+  ["artistaAcompanante","Acompañamiento musical"], ["disquera","Disquera"],
+  ["fechaLanzamiento","Fecha de lanzamiento"], ["generoPrincipal","Género principal"],
+  ["pais","País"],
+];
+function registrarHistorial(f){
+  let prev = null;
+  try{ prev = formSnapshot ? JSON.parse(formSnapshot) : null; }catch(e){ prev = null; }
+  const esNuevo = !prev || !albums.some(a=>a.id===f.id);
+  if(!Array.isArray(f.historial)) f.historial = [];
+  const cambios = [];
+  if(!esNuevo && prev){
+    CAMPOS_HISTORIAL.forEach(([key,label]) => {
+      if((prev[key]||"") !== (f[key]||"")) cambios.push(label);
+    });
+    if(JSON.stringify(prev.formato) !== JSON.stringify(f.formato)) cambios.push("Formato");
+    if(JSON.stringify(prev.catalogo) !== JSON.stringify(f.catalogo)) cambios.push("Número de catálogo");
+    if(JSON.stringify(prev.creditosTecnicos) !== JSON.stringify(f.creditosTecnicos)) cambios.push("Créditos técnicos de la carátula");
+    if(JSON.stringify(prev.canciones) !== JSON.stringify(f.canciones)) cambios.push("Lista de canciones");
+    if(JSON.stringify(prev.fotos) !== JSON.stringify(f.fotos)) cambios.push("Fotografías");
+    if((prev.masterAlbumId||"") !== (f.masterAlbumId||"")) cambios.push("Vínculo de versión/master release");
+  }
+  const resumen = esNuevo ? "Álbum creado." : (cambios.length ? `Se editó: ${cambios.join(", ")}.` : "Se guardó sin cambios detectados.");
+  f.historial.push({ fecha: new Date().toISOString(), resumen });
+}
+
+async function handleGuardar(){
+  const f = formState;
+  f.artistasInvitados = (f.artistasInvitados||[]).map(v => (v||"").trim()).filter(Boolean);
+  f.canciones = (f.canciones||[]).map(t => {
+    t.compositores = (t.compositores||[]).map(v => (v||"").trim()).filter(Boolean);
+    if(t.esMosaico){
+      t.cancionesMosaico = (t.cancionesMosaico||[])
+        .map(m => ({
+          nombre: (m.nombre||"").trim(),
+          interprete: (m.interprete||"").trim(),
+          genero: (m.genero||"").trim(),
+          compositores: (m.compositores||[]).map(v => (v||"").trim()).filter(Boolean)
+        }))
+        .filter(m => m.nombre || m.interprete || m.genero || m.compositores.length);
+    } else {
+      t.cancionesMosaico = [];
+    }
+    return t;
+  });
+  f.generoPrincipal = (f.generoPrincipal||"").trim();
+  f.pais = (f.pais||"").trim();
+  if(f.catalogo) f.catalogo.identificador = (f.catalogo.identificador||"").trim();
+  if(!f.nombreAlbum || !f.nombreAlbum.trim()){
+    toast("Por favor escribe el nombre del álbum.");
+    return;
+  }
+  if(!f.artistaPrincipal || !f.artistaPrincipal.trim()){
+    toast("Por favor escribe el artista principal.");
+    return;
+  }
+  if(f.masterAlbumId && !f.esSubversion){
+    const master = albums.find(a=>a.id===f.masterAlbumId);
+    if(master && norm(master.nombreAlbum) !== norm(f.nombreAlbum)){
+      toast(`El nombre debe coincidir con "${master.nombreAlbum}" para vincularlo como la misma versión, o marca la casilla de subversión.`, 6000);
+      return;
+    }
+  }
+  const slots = getSlotsForFormat(f.formato);
+  const requiredSlot = slots.find(s=>s.required);
+  if(requiredSlot && !(f.fotos.slots[requiredSlot.key] && f.fotos.slots[requiredSlot.key].data)){
+    toast(`Falta la foto obligatoria: ${requiredSlot.label}.`);
+    return;
+  }
+  const peso = calcularPesoAlbum(f);
+  if(peso > FIRESTORE_DOC_LIMIT){
+    const desglose = desglosePesoFotos(f);
+    const top = desglose.slice(0,3).map(d => `${d.label} (${(d.bytes/1024).toFixed(0)} KB)`).join(", ");
+    toast(`El álbum pesa ${(peso/1024/1024).toFixed(2)} MB y supera el límite de Firestore (~1 MB). Las fotos más pesadas: ${top}. Quita alguna o reemplázala por una más liviana.`, 8000);
+    return;
+  }
+  registrarHistorial(f);
+
+  const btnGuardar = document.getElementById("btnGuardar");
+  if(btnGuardar){ btnGuardar.disabled = true; btnGuardar.textContent = "Guardando…"; }
+  dbPut(f).catch(err => {
+    console.error(err);
+    toast(`No se pudo confirmar "${f.nombreAlbum}" en el servidor. Sigue guardado en este dispositivo y se reintentará solo cuando haya conexión.`, 7000);
+  });
+  const idx = albums.findIndex(a=>a.id===f.id);
+  if(idx>=0) albums[idx] = f; else albums.push(f);
+  closeForm();
+  renderMain();
+  toast("Álbum guardado.");
+}
+
+function closeForm(){
+  document.getElementById("modalRoot").innerHTML = "";
+  formState = null;
+  formSnapshot = null;
+}
+
+
+function tracklistRowsHtml(tracks, labelPrefix){
+  return tracks.map((t,i) => {
+    // Mosaico: fila principal con lado/disco, acompañamiento y duración
+    // total, seguida de una fila indentada por cada canción contenida.
+    if(t.esMosaico){
+      const subRows = (t.cancionesMosaico||[]).map(m => {
+        const comp = Array.isArray(m.compositores) ? m.compositores.filter(Boolean) : [];
+        const subParts = [];
+        if(comp.length) subParts.push(`Comp.: ${escapeHtml(comp.join(", "))}`);
+        if(m.genero) subParts.push(`Género: ${escapeHtml(m.genero)}`);
+        return `
+        <tr class="mosaico-sub-row">
+          <td class="tnum"></td>
+          <td class="tname" style="padding-left:20px;">${m.interprete ? `${entityLinkHtml('artista', m.interprete)} — ` : ""}${escapeHtml(m.nombre || "—")}
+            ${subParts.length ? `<span class="tsub">${subParts.join(" · ")}</span>` : ""}
+          </td>
+          <td class="taccomp" data-label="Acompañamiento musical">—</td>
+          <td class="tdur" data-label="Duración">—</td>
+        </tr>`;
+      }).join("");
+      return `
+      <tr>
+        <td class="tnum">${labelPrefix ? `${labelPrefix}${i+1}` : (i+1)}</td>
+        <td class="tname"><em>${escapeHtml(t.nombre || "Mosaico")}</em> <span class="tsub">Mosaico</span></td>
+        <td class="taccomp" data-label="Acompañamiento musical">${escapeHtml(t.agrupacionAcompanante || "—")}</td>
+        <td class="tdur" data-label="Duración">${escapeHtml(t.duracion || "—")}</td>
+      </tr>${subRows}`;
+    }
+    const compositores = Array.isArray(t.compositores) ? t.compositores.filter(Boolean) : ((t.compositor||"").trim() ? [t.compositor.trim()] : []);
+    const subParts = [];
+    if(compositores.length) subParts.push(`Comp.: ${escapeHtml(compositores.join(", "))}`);
+    if(t.arreglista) subParts.push(`Arr.: ${escapeHtml(t.arreglista)}`);
+    if(t.genero) subParts.push(`Género: ${escapeHtml(t.genero)}`);
+    return `
+    <tr>
+      <td class="tnum">${labelPrefix ? `${labelPrefix}${i+1}` : (i+1)}</td>
+      <td class="tname">${t.interprete ? `${entityLinkHtml('artista', t.interprete)} — ` : ""}${escapeHtml(t.nombre || "—")}
+        ${subParts.length ? `<span class="tsub">${subParts.join(" · ")}</span>` : ""}
+      </td>
+      <td class="taccomp" data-label="Acompañamiento musical">${escapeHtml(t.agrupacionAcompanante || "—")}</td>
+      <td class="tdur" data-label="Duración">${escapeHtml(t.duracion || "—")}</td>
+    </tr>
+  `;
+  }).join("");
+}
+
+function renderTracklistDetail(a){
+  if(!a.canciones.length){
+    return `<p style="color:var(--text-muted); font-size:0.85rem;">Sin canciones registradas.</p>`;
+  }
+  const sectionOptions = getTrackSectionOptions(a.formato);
+  const tableHead = `<thead><tr><th>#</th><th>Canción</th><th>Acompañamiento musical</th><th>Duración</th></tr></thead>`;
+
+  if(!sectionOptions){
+    return `<table class="tracklist-table">${tableHead}<tbody>${tracklistRowsHtml(a.canciones, null)}</tbody></table>`;
+  }
+
+  let html = "";
+  sectionOptions.forEach(opt => {
+    const group = a.canciones.filter(t => (t.seccion||"") === opt.value);
+    if(group.length === 0) return;
+    html += `<h4 style="font-family:var(--font-display); color:var(--amber-bright); margin:14px 0 6px; font-size:0.95rem;">${escapeHtml(opt.label)}</h4>`;
+    const prefix = /^[0-9]+$/.test(opt.value) ? null : opt.value;
+    html += `<table class="tracklist-table">${tableHead}<tbody>${tracklistRowsHtml(group, prefix)}</tbody></table>`;
+  });
+  const sinSeccion = a.canciones.filter(t => !(t.seccion) || !sectionOptions.some(o=>o.value===t.seccion));
+  if(sinSeccion.length){
+    html += `<h4 style="font-family:var(--font-display); color:var(--text-muted); margin:14px 0 6px; font-size:0.95rem;">Sin sección asignada</h4>`;
+    html += `<table class="tracklist-table">${tableHead}<tbody>${tracklistRowsHtml(sinSeccion, null)}</tbody></table>`;
+  }
+  return html;
+}
+
+function openDetail(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  const cfg = FORMATOS[a.formato.tipo] || FORMATOS.LP;
+  const slots = getSlotsForFormat(a.formato);
+  const slotPhotos = slots
+    .map(s => a.fotos.slots && a.fotos.slots[s.key] ? { key:s.key, label:s.label, data:a.fotos.slots[s.key].data, thumb:a.fotos.slots[s.key].thumb } : null)
+    .filter(p => p && p.data);
+  const coverKey = getCoverSlotKey(a.formato);
+  if(coverKey){
+    const coverIdx = slotPhotos.findIndex(p => p.key === coverKey);
+    if(coverIdx > 0){
+      const [coverPhoto] = slotPhotos.splice(coverIdx, 1);
+      slotPhotos.unshift(coverPhoto);
+    }
+  }
+  const extraPhotos = (a.fotos.extra||[]).filter(p=>p.data).map(p => ({ label: p.label || "Foto adicional", data:p.data, thumb:p.thumb }));
+  const allPhotos = slotPhotos.concat(extraPhotos);
+  const cover = allPhotos[0] ? allPhotos[0].data : null;
+
+  const formatoDesc = a.formato.tipo === "SENCILLO_VINILO"
+    ? `${cfg.label} · ${a.formato.rpm} RPM`
+    : a.formato.tipo === "OTRO" ? (a.formato.nombreOtro || "Otro formato")
+    : a.formato.tipo === "CD" ? `CD · ${Math.min(5,Math.max(1,parseInt(a.formato.numDiscos||1,10)))} disco${(a.formato.numDiscos||1)>1?'s':''}`
+    : cfg.label;
+
+  const secondaries = getSecondaryArtists(a);
+  const otherGenres = getOtherGenres(a);
+  const allGenres = [];
+  if(a.generoPrincipal && a.generoPrincipal.trim()) allGenres.push(a.generoPrincipal.trim());
+  allGenres.push(...otherGenres);
+  const syncedDetail = syncStatus[a.id] === true;
+  const root = document.getElementById("modalRoot");
+  root.innerHTML = `
+  <div class="modal-overlay" id="detailOverlay" data-album-id="${a.id}" onclick="if(event.target===this) window.__discApp.closeDetail()">
+    <div class="modal" style="max-width:820px;">
+      <div class="modal-header" style="align-items:flex-start;">
+        <div>
+          <h2>${escapeHtml(buildAlbumInfoLine(a))}</h2>
+          <div class="sync-badge ${syncedDetail ? 'synced':'pending'}" style="position:static; display:inline-block; margin-top:6px;" title="${syncedDetail ? 'Confirmado en el servidor' : 'Aún no se confirma en el servidor (sin conexión o guardando)'}">${syncedDetail ? '✓ Sincronizado' : '⏳ No sincronizado'}</div>
+        </div>
+        <button class="close-x" onclick="window.__discApp.closeDetail()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="detail-hero">
+          <div class="detail-cover" style="${cover?`background-image:url('${cover}')`:''}"></div>
+          <div class="detail-info">
+            <dl>
+              <dt>Nombre del álbum</dt><dd>${escapeHtml(a.nombreAlbum || "Sin título")}</dd>
+              <dt>Fecha de lanzamiento</dt><dd>${formatFecha(a.fechaLanzamiento)}</dd>
+              <dt>Artista principal</dt><dd>${a.artistaPrincipal ? entityLinkHtml('artista', a.artistaPrincipal) : "Artista desconocido"}</dd>
+              ${secondaries.length ? `<dt>Artistas invitados</dt><dd>${secondaries.map(n => entityLinkHtml('artista', n)).join(", ")}</dd>` : ""}
+              ${a.artistaAcompanante && a.artistaAcompanante.trim() ? `<dt>Orquesta</dt><dd>${escapeHtml(a.artistaAcompanante.trim())}</dd>` : ""}
+              <dt>Género${allGenres.length>1?"s":""}</dt><dd>${allGenres.length ? allGenres.map(g => entityLinkHtml('genero', g)).join(", ") : "—"}</dd>
+              <dt>Formato</dt><dd>${escapeHtml(formatoDesc)}</dd>
+              <dt>Disquera</dt><dd>${a.disquera ? entityLinkHtml('disquera', a.disquera) : "—"}</dd>
+              ${a.pais ? `<dt>País</dt><dd>${escapeHtml(a.pais)}</dd>` : ""}
+              ${(a.catalogo && a.catalogo.identificador) ? `<dt>N.º de catálogo</dt><dd>${escapeHtml(a.catalogo.identificador)}${(a.formato.tipo==="LP"||a.formato.tipo==="SENCILLO_VINILO") ? ` (${a.catalogo.modoSonido==="mono"?"Monofónico":"Estéreo"})` : ""}</dd>` : ""}
+              ${calcularDuracionTotalAlbum(a) ? `<dt>Duración</dt><dd>${escapeHtml(calcularDuracionTotalAlbum(a))}</dd>` : ""}
+              ${creditosTecnicosLine(a) ? `<dt>Carátula</dt><dd>${creditosTecnicosLine(a)}</dd>` : ""}
+            </dl>
+            <div class="toolbar-detail">
+              <button class="btn btn-sm btn-primary" onclick="window.__discApp.editFromDetail('${a.id}')">Editar</button>
+              <button class="btn btn-sm btn-ghost" onclick="window.__discApp.exportAlbumPDF('${a.id}')">Ficha en PDF</button>
+              <button class="btn btn-sm btn-ghost" onclick="window.__discApp.shareAlbum('${a.id}')">Compartir</button>
+              <button class="btn btn-sm btn-ghost" onclick="window.__discApp.exportAlbum('${a.id}')">Exportar este álbum</button>
+              <button class="btn btn-sm btn-danger" onclick="window.__discApp.deleteAlbum('${a.id}')">Eliminar álbum</button>
+            </div>
+          </div>
+        </div>
+
+        <fieldset class="section">
+          <legend>Fotografías (${allPhotos.length})</legend>
+          ${allPhotos.length ? `<div class="gallery">${allPhotos.map(p => `
+            <div class="gallery-item" onclick="window.__discApp.openLightbox('${p.data.replace(/'/g,"\\'")}')">
+              <img src="${getDisplayPhoto(p)}" alt="${escapeHtml(p.label)}" loading="lazy">
+              <div class="g-label">${escapeHtml(p.label)}</div>
+            </div>`).join("")}</div>` : `<p style="color:var(--text-muted); font-size:0.85rem;">Sin fotografías.</p>`}
+        </fieldset>
+
+        <fieldset class="section">
+          <legend>Lista de canciones</legend>
+          ${renderTracklistDetail(a)}
+        </fieldset>
+
+        ${renderVersionesSection(a)}
+
+        <fieldset class="section">
+          <legend>Historial de cambios (solo lectura)</legend>
+          ${renderHistorialSection(a)}
+        </fieldset>
+      </div>
+    </div>
+  </div>`;
+}
+
+function creditosTecnicosLine(a){
+  const ct = a.creditosTecnicos || {};
+  if(!ct.origenCaratula) return "";
+  if(ct.origenCaratula === "remasterizada") return "Imágenes remasterizadas/restauradas digitalmente.";
+  const estado = ESTADOS_CONSERVACION.find(e=>e.value===ct.estadoConservacion);
+  return `Tomada directamente del disco físico${estado ? ` — Estado: ${escapeHtml(estado.label)}` : ""}.`;
+}
+
+// Sección de "otras versiones" del mismo master release (por país u otra
+// causa), con acceso directo a comparar los datos del disco entre ellas.
+function renderVersionesSection(a){
+  const familia = getVersionFamily(a).filter(v => v.id !== a.id);
+  if(!familia.length) return "";
+  return `
+    <fieldset class="section">
+      <legend>Otras versiones de este álbum (master release)</legend>
+      <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr)); gap:14px;">
+        ${familia.map(v => `
+          <div class="card" style="cursor:pointer;" onclick="window.__discApp.openDetail('${v.id}')">
+            <div class="sleeve"><div class="cover ${firstPhoto(v)?'':'no-photo'}" ${firstPhoto(v)?`style="background-image:url('${firstPhoto(v)}')"`:''}></div>
+              <div class="format-badge">${formatBadgeText(v)}</div>
+              <div class="year-stamp">${yearOf(v.fechaLanzamiento)}</div>
+            </div>
+            <div class="card-meta"><h3 style="font-size:0.88rem;">${escapeHtml(v.pais || "País sin especificar")}</h3>
+              ${v.esSubversion ? `<div class="accomp">Subversión</div>` : ""}
+            </div>
+          </div>`).join("")}
+      </div>
+      <button type="button" class="btn btn-sm btn-ghost" style="margin-top:12px;" onclick="window.__discApp.compareVersions('${a.id}')">Comparar versiones</button>
+    </fieldset>`;
+}
+
+function renderHistorialSection(a){
+  const hist = (a.historial||[]).slice().sort((x,y)=> (y.fecha||"").localeCompare(x.fecha||""));
+  if(!hist.length) return `<p style="color:var(--text-muted); font-size:0.85rem;">Aún no hay cambios registrados.</p>`;
+  return `<div style="display:flex; flex-direction:column; gap:8px;">
+    ${hist.map(h => `
+      <div style="border:1px solid var(--border); border-radius:8px; padding:8px 12px; background:var(--surface);">
+        <div style="font-family:var(--font-mono); font-size:0.72rem; color:var(--text-muted);">${new Date(h.fecha).toLocaleString('es')}</div>
+        <div style="font-size:0.85rem;">${escapeHtml(h.resumen)}</div>
+      </div>`).join("")}
+  </div>`;
+}
+
+// Comparación de discos (no de canciones): tabla lado a lado con los
+// datos de catalogación de cada versión de la misma master release.
+function compareVersions(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  const familia = getVersionFamily(a);
+  const filas = [
+    ["País", v => v.pais || "—"],
+    ["Fecha de lanzamiento", v => formatFecha(v.fechaLanzamiento)],
+    ["Disquera", v => escapeHtml(v.disquera || "—")],
+    ["Formato", v => escapeHtml(formatBadgeText(v))],
+    ["N.º de catálogo", v => escapeHtml((v.catalogo && v.catalogo.identificador) || "—")],
+    ["Tipo de grabación", v => (v.formato.tipo==="LP"||v.formato.tipo==="SENCILLO_VINILO") ? (v.catalogo && v.catalogo.modoSonido==="mono" ? "Monofónico" : "Estéreo") : "—"],
+    ["Carátula", v => creditosTecnicosLine(v) || "—"],
+    ["Subversión", v => v.esSubversion ? "Sí" : "No"],
+  ];
+  const root = document.getElementById("modalRoot");
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.onclick = (e) => { if(e.target===overlay) overlay.remove(); };
+  overlay.innerHTML = `
+    <div class="modal" style="max-width:${Math.min(1100, 260 + familia.length*220)}px;">
+      <div class="modal-header"><h2>Comparar versiones — ${escapeHtml(a.nombreAlbum)}</h2><button class="close-x">&times;</button></div>
+      <div class="modal-body" style="overflow-x:auto;">
+        <table class="tracklist-table">
+          <thead><tr><th></th>${familia.map(v=>`<th>${escapeHtml(v.pais||"Sin país")}</th>`).join("")}</tr></thead>
+          <tbody>
+            ${filas.map(([label,fn]) => `<tr><td class="tname">${label}</td>${familia.map(v=>`<td>${fn(v)}</td>`).join("")}</tr>`).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+  overlay.querySelector(".close-x").onclick = () => overlay.remove();
+  root.appendChild(overlay);
+}
+
+function closeDetail(){
+  document.getElementById("modalRoot").innerHTML = "";
+}
+
+function editFromDetail(id){
+  closeDetail();
+  openForm(id);
+}
+
+async function deleteAlbum(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  if(!confirm("¿Eliminar este álbum de tu Baúl Musical?")) return;
+  dbDelete(id).catch(err => {
+    console.error(err);
+    toast(`No se pudo confirmar en el servidor la eliminación de "${a.nombreAlbum}". Se reintentará solo cuando haya conexión.`, 7000);
+  });
+  albums = albums.filter(x=>x.id!==id);
+  closeDetail();
+  renderMain();
+  toastWithAction("Álbum eliminado.", "Deshacer", () => {
+    dbPut(a).catch(err => {
+      console.error(err);
+      toast(`No se pudo confirmar en el servidor la restauración de "${a.nombreAlbum}".`, 7000);
+    });
+    albums.push(a);
+    renderMain();
+  });
+}
+
+function openLightbox(dataUrl){
+  const root = document.getElementById("modalRoot");
+  const lb = document.createElement("div");
+  lb.className = "lightbox";
+  lb.innerHTML = `<img src="${dataUrl}">`;
+  lb.onclick = () => lb.remove();
+  root.appendChild(lb);
+}
+
+
+/* ----------------------------------------------------------------------
+ * INTEGRACIÓN CON LA API DE DISCOGS
+ * Permite buscar un álbum en Discogs (base de datos musical pública) y
+ * autocompletar campos del formulario (artista, año, disquera, lista de
+ * canciones, portada, etc.) en vez de escribirlos todos a mano.
+ *
+ * Requiere opcionalmente un "personal access token" de Discogs para
+ * evitar los límites de peticiones anónimas. Cada usuario puede generar
+ * el suyo gratis en https://www.discogs.com/settings/developers y se
+ * guarda solo en su propio navegador (localStorage), nunca en Firestore
+ * ni en el código fuente.
+ * ---------------------------------------------------------------------- */
+const DISCOGS_TOKEN_KEY = "elBaulMusical.discogsToken";
+
+function getDiscogsToken(){
+  try{ return localStorage.getItem(DISCOGS_TOKEN_KEY) || ""; }catch(e){ return ""; }
+}
+function setDiscogsToken(token){
+  try{ localStorage.setItem(DISCOGS_TOKEN_KEY, (token||"").trim()); }catch(e){  }
+}
+
+function discogsUrl(path, params){
+  const url = new URL("https://api.discogs.com" + path);
+  Object.entries(params||{}).forEach(([k,v]) => { if(v!==undefined && v!==null && v!=="") url.searchParams.set(k, v); });
+  const token = getDiscogsToken();
+  if(token) url.searchParams.set("token", token);
+  return url.toString();
+}
+
+async function discogsFetchJson(url){
+  const res = await fetch(url, { headers: { "Accept":"application/json" } });
+  if(!res.ok){
+    const err = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return await res.json();
+}
+
+async function urlToDataUrl(url){
+  const res = await fetch(url);
+  if(!res.ok) throw new Error(`HTTP ${res.status}`);
+  const blob = await res.blob();
+  return await new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+async function runDiscogsSearch(){
+  const query = (discogsQuery||"").trim();
+  if(!query){ toast("Escribe el nombre del álbum o artista para buscar."); return; }
+  discogsLoading = true;
+  discogsError = "";
+  discogsResults = [];
+  renderDiscogsResults();
+  try{
+    const url = discogsUrl("/database/search", { q: query, type: "release", per_page: 8 });
+    const data = await discogsFetchJson(url);
+    discogsResults = (data.results||[]).map(r => ({
+      id: r.id,
+      title: r.title || "",
+      year: r.year || "",
+      format: Array.isArray(r.format) ? r.format.join(", ") : "",
+      thumb: r.thumb || r.cover_image || ""
+    }));
+    if(!discogsResults.length) discogsError = "Sin resultados. Prueba con otro nombre (artista + álbum suele funcionar mejor).";
+  }catch(err){
+    console.error(err);
+    discogsError = "No se pudo consultar Discogs (puede ser un límite de peticiones o falta de conexión). Prueba con un token en la sección de abajo o inténtalo de nuevo en un momento.";
+  }finally{
+    discogsLoading = false;
+    renderDiscogsResults();
+  }
+}
+
+function renderDiscogsResults(){
+  const wrap = document.getElementById("discogsResults");
+  if(!wrap) return;
+  if(discogsLoading){
+    wrap.innerHTML = `<div class="hint" style="margin-top:12px;">Buscando en Discogs…</div>`;
+    return;
+  }
+  if(discogsError){
+    wrap.innerHTML = `<div class="hint" style="margin-top:12px; color:var(--danger-bright);">${escapeHtml(discogsError)}</div>`;
+    return;
+  }
+  if(!discogsResults.length){
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.innerHTML = `<div class="discogs-results-list">${discogsResults.map(r => `
+    <div class="discogs-result-item" data-discogsid="${r.id}">
+      <div class="discogs-result-thumb" style="${r.thumb?`background-image:url('${r.thumb}')`:''}"></div>
+      <div>
+        <div class="discogs-result-title">${escapeHtml(r.title)}</div>
+        <div class="discogs-result-meta">${escapeHtml([r.year, r.format].filter(Boolean).join(" · "))}</div>
+      </div>
+    </div>`).join("")}</div>`;
+  wrap.querySelectorAll("[data-discogsid]").forEach(el => {
+    el.onclick = () => applyDiscogsResult(el.dataset.discogsid);
+  });
+}
+
+async function applyDiscogsResult(releaseId){
+  discogsLoading = true;
+  discogsError = "";
+  renderDiscogsResults();
+  try{
+    const rel = await discogsFetchJson(discogsUrl(`/releases/${releaseId}`, {}));
+    discogsLoading = false;
+    renderDiscogsResults();
+    const mapping = computeDiscogsMapping(rel);
+    openDiscogsPickModal(mapping);
+  }catch(err){
+    console.error(err);
+    discogsError = "No se pudo cargar este álbum desde Discogs (puede ser un límite de peticiones o falta de conexión). Inténtalo de nuevo en un momento.";
+    discogsLoading = false;
+    renderDiscogsResults();
+  }
+}
+
+function computeDiscogsMapping(rel){
+  const cleanName = n => (n||"").replace(/\s*\(\d+\)\s*$/, "").trim();
+  const out = {};
+
+  if(rel.title) out.nombreAlbum = rel.title;
+
+  if(Array.isArray(rel.artists) && rel.artists.length){
+    const principal = cleanName(rel.artists[0].name);
+    if(principal){
+      out.artistaPrincipal = principal;
+      out.artistasInvitados = rel.artists.slice(1).map(a => cleanName(a.name)).filter(Boolean);
+    }
+  }
+
+  if(rel.year) out.fechaLanzamiento = `${rel.year}-01-01`;
+
+  if(Array.isArray(rel.labels) && rel.labels.length && rel.labels[0].name){
+    out.disquera = rel.labels[0].name;
+  }
+
+  const genero = (Array.isArray(rel.styles) && rel.styles[0]) || (Array.isArray(rel.genres) && rel.genres[0]) || "";
+  if(genero) out.generoPrincipal = genero;
+
+  const fmt = (Array.isArray(rel.formats) && rel.formats[0]) || {};
+  const fmtName = (fmt.name||"").toLowerCase();
+  if(fmtName){
+    const descs = (fmt.descriptions||[]).map(d => (d||"").toLowerCase());
+    if(fmtName.includes("vinyl") && descs.some(d => d.includes('7"') || d.includes("single"))){
+      out.formato = { tipo:"SENCILLO_VINILO", rpm: descs.some(d=>d.includes("78"))?"78":"45", nombreOtro:"", numDiscos:1 };
+    } else if(fmtName.includes("vinyl") || fmtName.includes("lp")){
+      out.formato = { tipo:"LP", rpm:"45", nombreOtro:"", numDiscos:1 };
+    } else if(fmtName.includes("cd") || fmtName.includes("cdr")){
+      out.formato = { tipo:"CD", rpm:"45", nombreOtro:"", numDiscos: Math.min(5, Math.max(1, parseInt(fmt.qty,10)||1)) };
+    } else {
+      out.formato = { tipo:"OTRO", rpm:"45", nombreOtro: fmt.name, numDiscos:1 };
+    }
+  }
+
+  if(Array.isArray(rel.tracklist) && rel.tracklist.length){
+    const canciones = rel.tracklist
+      .filter(t => !t.type_ || t.type_ === "track")
+      .map(t => {
+        const extra = t.extraartists || [];
+        const compositores = extra.filter(ea => /writ|compos|letra|autor/i.test(ea.role||"")).map(ea => cleanName(ea.name));
+        const arreglista = cleanName((extra.find(ea => /arrange|arreg/i.test(ea.role||"")) || {}).name);
+        const pos = (t.position||"").trim();
+        const mDisc = /^(\d+)[-.]/.exec(pos);
+        const mSide = /^([A-Za-z])/.exec(pos);
+        const seccion = mDisc ? mDisc[1] : (mSide ? mSide[1].toUpperCase() : "");
+        return {
+          nombre: t.title || "",
+          interprete: "",
+          agrupacionAcompanante: "",
+          compositores: compositores.length ? compositores : [""],
+          arreglista: arreglista || "",
+          genero: "",
+          seccion,
+          duracion: normalizarDuracion(t.duration || "")
+        };
+      });
+    if(canciones.length) out.canciones = canciones;
+  }
+
+  const img = (rel.images && (rel.images.find(i=>i.type==="primary") || rel.images[0])) || null;
+  if(img && img.uri) out.coverUri = img.uri;
+
+  return out;
+}
+
+const DISCOGS_FIELDS = [
+  { key:"nombreAlbum", label:"Nombre del álbum",
+    preview: m => m.nombreAlbum,
+    current: () => formState.nombreAlbum || "(vacío)" },
+  { key:"artistaPrincipal", label:"Artista principal y artistas invitados",
+    preview: m => m.artistaPrincipal + (m.artistasInvitados && m.artistasInvitados.length ? ` (con ${m.artistasInvitados.join(", ")})` : ""),
+    current: () => formState.artistaPrincipal || "(vacío)" },
+  { key:"fechaLanzamiento", label:"Fecha de lanzamiento (año)",
+    preview: m => yearOf(m.fechaLanzamiento),
+    current: () => formState.fechaLanzamiento ? yearOf(formState.fechaLanzamiento) : "(vacío)" },
+  { key:"disquera", label:"Disquera",
+    preview: m => m.disquera,
+    current: () => formState.disquera || "(vacío)" },
+  { key:"generoPrincipal", label:"Género principal",
+    preview: m => m.generoPrincipal,
+    current: () => formState.generoPrincipal || "(vacío)" },
+  { key:"formato", label:"Formato (tipo de disco)",
+    preview: m => (FORMATOS[m.formato.tipo] ? FORMATOS[m.formato.tipo].label : m.formato.tipo) + (m.formato.tipo==="SENCILLO_VINILO" ? ` · ${m.formato.rpm} RPM` : ""),
+    current: () => FORMATOS[formState.formato.tipo] ? FORMATOS[formState.formato.tipo].label : "(vacío)" },
+  { key:"canciones", label:"Lista de canciones (reemplaza toda la lista actual)",
+    preview: m => `${m.canciones.length} canción(es)`,
+    current: () => formState.canciones.length ? `${formState.canciones.length} canción(es)` : "(vacío)" },
+  { key:"coverUri", label:"Portada / carátula frontal",
+    preview: () => "1 imagen",
+    current: () => {
+      const k = getCoverSlotKey(formState.formato);
+      return (k && formState.fotos.slots[k] && formState.fotos.slots[k].data) ? "ya tiene una" : "(vacío)";
+    } },
+];
+
+function openDiscogsPickModal(mapping){
+  const available = DISCOGS_FIELDS.filter(f => {
+    const v = mapping[f.key];
+    return v !== undefined && v !== null && v !== "" && !(Array.isArray(v) && !v.length);
+  });
+  if(!available.length){
+    toast("Discogs no trajo datos útiles para este álbum.");
+    return;
+  }
+  const root = document.getElementById("modalRoot");
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay discogs-pick-overlay";
+  overlay.innerHTML = `
+    <div class="modal" style="max-width:580px;">
+      <div class="modal-header">
+        <h2>Elegir datos a traer de Discogs</h2>
+        <button class="close-x" id="discogsPickClose">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint" style="margin-bottom:14px;">Lo que dejes sin marcar se conserva tal como está en el formulario.</div>
+        <div class="discogs-pick-list">
+          ${available.map(f => `
+            <label class="discogs-pick-row">
+              <input type="checkbox" checked data-pickkey="${f.key}">
+              <div>
+                <div class="discogs-pick-label">${escapeHtml(f.label)}</div>
+                <div class="discogs-pick-preview">Discogs trae: ${escapeHtml(f.preview(mapping))}<br>Actualmente: ${escapeHtml(f.current())}</div>
+              </div>
+            </label>`).join("")}
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="discogsPickCancel">Cancelar</button>
+        <button class="btn btn-primary" id="discogsPickApply">Traer seleccionados</button>
+      </div>
+    </div>`;
+  root.appendChild(overlay);
+
+  const close = () => overlay.remove();
+  overlay.onclick = (e) => { if(e.target===overlay) close(); };
+  document.getElementById("discogsPickClose").onclick = close;
+  document.getElementById("discogsPickCancel").onclick = close;
+  document.getElementById("discogsPickApply").onclick = () => {
+    const selected = Array.from(overlay.querySelectorAll("[data-pickkey]:checked")).map(el=>el.dataset.pickkey);
+    close();
+    applyDiscogsSelection(mapping, selected);
+  };
+}
+
+async function applyDiscogsSelection(mapping, selectedKeys){
+  const sel = new Set(selectedKeys);
+
+  if(sel.has("nombreAlbum")) formState.nombreAlbum = mapping.nombreAlbum;
+  if(sel.has("artistaPrincipal")){
+    formState.artistaPrincipal = mapping.artistaPrincipal;
+    formState.artistasInvitados = mapping.artistasInvitados || [];
+  }
+  if(sel.has("fechaLanzamiento")) formState.fechaLanzamiento = mapping.fechaLanzamiento;
+  if(sel.has("disquera")) formState.disquera = mapping.disquera;
+  if(sel.has("generoPrincipal")) formState.generoPrincipal = mapping.generoPrincipal;
+  if(sel.has("formato")){
+    const formatoCambio = formState.formato.tipo !== mapping.formato.tipo;
+    formState.formato = mapping.formato;
+    if(formatoCambio) formState.fotos.slots = {}; 
+  }
+  if(sel.has("canciones")) formState.canciones = mapping.canciones;
+
+  if(sel.has("coverUri") && mapping.coverUri){
+    const coverKey = getCoverSlotKey(formState.formato);
+    if(coverKey){
+      try{
+        const rawDataUrl = await urlToDataUrl(mapping.coverUri);
+        const dataUrl = await comprimirFotoCompleta(rawDataUrl); 
+        const thumb = await generateThumbnail(rawDataUrl);
+        formState.fotos.slots[coverKey] = { data: dataUrl, thumb };
+      }catch(imgErr){
+        console.error(imgErr);
+        formState.fotos.slots[coverKey] = { data: mapping.coverUri, thumb: null };
+      }
+    }
+  }
+
+  discogsResults = [];
+  discogsQuery = [formState.artistaPrincipal, formState.nombreAlbum].filter(s=>s&&s.trim()).join(" ");
+  renderFormBody();
+  toast("Datos de Discogs aplicados. Revisa y ajusta lo que haga falta antes de guardar.");
+}
+
+
+/* ----------------------------------------------------------------------
+ * EXPORTAR / IMPORTAR RESPALDOS (JSON)
+ * Como complemento a Firestore, la app permite exportar toda la
+ * colección (o un solo álbum) a un archivo .json descargable, y
+ * reimportarlo después. Útil como respaldo manual o para migrar entre
+ * cuentas/proyectos de Firebase.
+ * ---------------------------------------------------------------------- */
+function exportBackup(){
+  const payload = { app:"el-baul-musical", version:1, exportedAt:new Date().toISOString(), albums };
+  const blob = new Blob([JSON.stringify(payload)], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0,10);
+  a.href = url;
+  a.download = `el-baul-musical-backup-${stamp}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  toast("Copia de seguridad exportada.");
+}
+
+async function comprimirFotosDeAlbum(alb){
+  const fotos = alb.fotos || { slots:{}, extra:[] };
+  const slots = fotos.slots || {};
+  for(const key of Object.keys(slots)){
+    const foto = slots[key];
+    if(foto && typeof foto.data === "string" && foto.data.startsWith("data:")){
+      foto.data = await comprimirFotoCompleta(foto.data);
+      if(!foto.thumb) foto.thumb = await generateThumbnail(foto.data);
+    }
+  }
+  const extra = fotos.extra || [];
+  for(const foto of extra){
+    if(foto && typeof foto.data === "string" && foto.data.startsWith("data:")){
+      foto.data = await comprimirFotoCompleta(foto.data);
+      if(!foto.thumb) foto.thumb = await generateThumbnail(foto.data);
+    }
+  }
+}
+
+async function importFiles(fileList){
+  const files = Array.from(fileList || []);
+  if(!files.length) return;
+
+  if(files.length === 1){
+    try{
+      const text = await files[0].text();
+      const payload = JSON.parse(text);
+      if(payload && Array.isArray(payload.albums) && !payload.single){
+        if(!payload.albums.length) throw new Error("Formato inválido");
+        const mode = confirm(`Se encontraron ${payload.albums.length} álbum(es) en la copia.\n\nAceptar = combinar con tu colección actual.\nCancelar = reemplazar toda tu colección actual.`);
+        toast("Importando… si hay fotos pesadas puede tardar un poco.");
+        if(!mode){
+          dbClearAll().catch(err => {
+            console.error(err);
+            toast("No se pudo confirmar en el servidor el borrado de la colección anterior.", 7000);
+          });
+        }
+        let fallidos = 0;
+        for(const alb of payload.albums){
+          if(!alb.id) alb.id = uid();
+          try{
+            await comprimirFotosDeAlbum(alb);
+            const peso = calcularPesoAlbum(alb);
+            if(peso > FIRESTORE_DOC_LIMIT){
+              throw new Error(`Álbum "${alb.nombreAlbum||alb.id}" pesa ${(peso/1024/1024).toFixed(2)} MB, supera el límite de Firestore.`);
+            }
+            dbPut(alb).catch(err => {
+              console.error(err);
+              toast(`No se pudo confirmar en el servidor: "${alb.nombreAlbum||alb.id}".`, 7000);
+            });
+          }catch(err){
+            console.error(err);
+            fallidos++;
+          }
+        }
+        toast(fallidos ? `Importación terminada con ${fallidos} álbum(es) con error (revisa la consola).` : "Copia importada correctamente.");
+        return;
+      }
+    }catch(err){
+      console.error(err);
+      toast("No se pudo leer el archivo.");
+      return;
+    }
+  }
+
+  let imported = 0;
+  let skipped = 0;
+  for(const file of files){
+    try{
+      const text = await file.text();
+      const payload = JSON.parse(text);
+      let albumsToImport = [];
+      if(payload && payload.album && typeof payload.album === "object"){
+        albumsToImport = [payload.album];
+      } else if(payload && Array.isArray(payload.albums)){
+        albumsToImport = payload.albums;
+      } else if(payload && payload.nombreAlbum !== undefined){
+        albumsToImport = [payload];
+      }
+      if(!albumsToImport.length){ skipped++; continue; }
+      for(const alb of albumsToImport){
+        alb.id = uid();
+        await comprimirFotosDeAlbum(alb);
+        const peso = calcularPesoAlbum(alb);
+        if(peso > FIRESTORE_DOC_LIMIT){
+          throw new Error(`Álbum "${alb.nombreAlbum||alb.id}" pesa ${(peso/1024/1024).toFixed(2)} MB, supera el límite de Firestore.`);
+        }
+        dbPut(alb).catch(err => {
+          console.error(err);
+          toast(`No se pudo confirmar en el servidor: "${alb.nombreAlbum||alb.id}".`, 7000);
+        });
+        imported++;
+      }
+    }catch(err){
+      console.error(err);
+      skipped++;
+    }
+  }
+  if(imported && !skipped){
+    toast(`${imported} álbum${imported>1?"es":""} importado${imported>1?"s":""} correctamente.`);
+  } else if(imported && skipped){
+    toast(`${imported} álbum${imported>1?"es":""} importado${imported>1?"s":""}, ${skipped} archivo(s) no se pudieron leer.`);
+  } else {
+    toast("No se pudo leer el/los archivo(s).");
+  }
+}
+
+function exportAlbum(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  const payload = { app:"el-baul-musical", version:1, exportedAt:new Date().toISOString(), single:true, album:a };
+  const blob = new Blob([JSON.stringify(payload)], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  const stamp = new Date().toISOString().slice(0,10);
+  const safeName = (a.nombreAlbum || "album").toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g,"")
+    .replace(/[^a-z0-9]+/g,"-").replace(/(^-|-$)/g,"") || "album";
+  link.href = url;
+  link.download = `el-baul-musical-${safeName}-${stamp}.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  toast("Álbum exportado.");
+}
+
+/* ----------------------------------------------------------------------
+ * COMPARTIR ÁLBUM (enlace directo de solo lectura, vía Firebase Hosting)
+ * Al compartir, se copia el álbum a la colección de nivel superior
+ * "publicShares/{albumId}" (fuera de users/{uid}/…), y se genera un
+ * enlace tipo "https://tu-proyecto.web.app/?share=<id>". Cualquiera con
+ * el enlace puede ver esa ficha sin iniciar sesión, en modo de solo
+ * lectura, gracias a `tryRenderPublicShare()` más abajo.
+ *
+ * ⚠️ Para que esto funcione hace falta una regla de seguridad de
+ * Firestore adicional (no se puede configurar desde este archivo),
+ * por ejemplo en la consola de Firebase → Firestore → Reglas:
+ *   match /publicShares/{albumId} {
+ *     allow read: if true;
+ *     allow write: if request.auth != null;
+ *   }
+ * ---------------------------------------------------------------------- */
+async function shareAlbum(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  const { dbFs, doc, setDoc } = window.__fb;
+  try{
+    await setDoc(doc(dbFs, "publicShares", a.id), a);
+  }catch(err){
+    console.error(err);
+    toast("No se pudo generar el enlace compartido. Revisa que exista la regla de Firestore para 'publicShares'.", 7000);
+    return;
+  }
+  const url = `${location.origin}${location.pathname}?share=${a.id}`;
+  try{
+    await navigator.clipboard.writeText(url);
+    toast("Enlace para compartir copiado al portapapeles.");
+  }catch(e){
+    prompt("Copia este enlace para compartir el álbum:", url);
+  }
+}
+
+// Si la URL trae ?share=<id>, muestra una versión de solo lectura del
+// álbum (sin login, sin editar/eliminar) leyendo publicShares/{id}, y
+// se salta por completo la pantalla de inicio de sesión normal.
+async function tryRenderPublicShare(){
+  const params = new URLSearchParams(location.search);
+  const shareId = params.get("share");
+  if(!shareId) return false;
+  document.getElementById("loginOverlay").style.display = "none";
+  const appbarEl = document.querySelector("header.appbar");
+  if(appbarEl) appbarEl.style.display = "none";
+  const main = document.querySelector("main");
+  main.innerHTML = `<div class="empty-state"><h2>Cargando álbum compartido…</h2></div>`;
+  try{
+    const { dbFs, doc, getDoc } = window.__fb;
+    const snap = await getDoc(doc(dbFs, "publicShares", shareId));
+    if(!snap.exists()){
+      main.innerHTML = `<div class="empty-state"><h2>Enlace no disponible</h2><p>Este álbum ya no está compartido, o el enlace es incorrecto.</p></div>`;
+      return true;
+    }
+    renderPublicAlbumReadOnly(snap.data(), main);
+  }catch(err){
+    console.error(err);
+    main.innerHTML = `<div class="empty-state"><h2>No se pudo cargar el álbum</h2><p>Revisa tu conexión e inténtalo de nuevo.</p></div>`;
+  }
+  return true;
+}
+
+function renderPublicAlbumReadOnly(a, main){
+  const cfg = FORMATOS[a.formato.tipo] || FORMATOS.LP;
+  const slots = getSlotsForFormat(a.formato);
+  const slotPhotos = slots
+    .map(s => a.fotos.slots && a.fotos.slots[s.key] ? { label:s.label, data:a.fotos.slots[s.key].data } : null)
+    .filter(p => p && p.data);
+  const extraPhotos = (a.fotos.extra||[]).filter(p=>p.data).map(p => ({ label: p.label || "Foto adicional", data:p.data }));
+  const allPhotos = slotPhotos.concat(extraPhotos);
+  const cover = allPhotos[0] ? allPhotos[0].data : null;
+  const formatoDesc = a.formato.tipo === "SENCILLO_VINILO" ? `${cfg.label} · ${a.formato.rpm} RPM` : formatBadgeText(a);
+  main.innerHTML = `
+    <div class="sync-badge synced" style="position:static; display:inline-block; margin-bottom:14px;">👁 Enlace compartido — Modo de solo lectura</div>
+    <div class="detail-hero">
+      <div class="detail-cover" style="${cover?`background-image:url('${cover}')`:''}"></div>
+      <div class="detail-info">
+        <h2>${escapeHtml(a.nombreAlbum || "Sin título")}</h2>
+        <div class="artist-line">${escapeHtml(a.artistaPrincipal||"")}</div>
+        <dl>
+          <dt>Fecha de lanzamiento</dt><dd>${formatFecha(a.fechaLanzamiento)}</dd>
+          ${a.pais ? `<dt>País</dt><dd>${escapeHtml(a.pais)}</dd>` : ""}
+          <dt>Disquera</dt><dd>${escapeHtml(a.disquera||"—")}</dd>
+          <dt>Formato</dt><dd>${escapeHtml(formatoDesc)}</dd>
+          ${(a.catalogo && a.catalogo.identificador) ? `<dt>N.º de catálogo</dt><dd>${escapeHtml(a.catalogo.identificador)}</dd>` : ""}
+          ${creditosTecnicosLine(a) ? `<dt>Carátula</dt><dd>${creditosTecnicosLine(a)}</dd>` : ""}
+        </dl>
+      </div>
+    </div>
+    <fieldset class="section"><legend>Fotografías</legend>
+      ${allPhotos.length ? `<div class="gallery">${allPhotos.map(p => `<div class="gallery-item" onclick="window.__discApp.openLightbox('${p.data.replace(/'/g,"\\'")}')"><img src="${p.data}" alt="${escapeHtml(p.label)}"><div class="g-label">${escapeHtml(p.label)}</div></div>`).join("")}</div>` : `<p style="color:var(--text-muted); font-size:0.85rem;">Sin fotografías.</p>`}
+    </fieldset>
+    <fieldset class="section"><legend>Lista de canciones</legend>${renderTracklistDetail(a)}</fieldset>
+  `;
+}
+
+/* ----------------------------------------------------------------------
+ * EXPORTAR FICHA DEL ÁLBUM EN PDF
+ * Arma una sola "hoja" HTML invisible (dos columnas: datos+fotos a la
+ * izquierda, canciones a la derecha) reutilizando clases CSS parecidas a
+ * las de la vista de detalle (detail-cover, tracklist-table, etc.), la
+ * rasteriza con html2canvas y la escala para caber en una sola página A4
+ * con jsPDF — ver detalles de cada paso en las funciones de abajo:
+ *   - asegurarFotosDiscogsLocales: repara fotos de Discogs que quedaron
+ *     como URL remota antes de rasterizar.
+ *   - agregarHojaUnicaPdf: hace el rasterizado + escalado a una página.
+ *   - exportAlbumPDF: arma el HTML de la ficha y junta todo lo anterior.
+ * ---------------------------------------------------------------------- */
+function getAllPhotosOrdered(a){
+  const slots = getSlotsForFormat(a.formato);
+  const slotPhotos = slots
+    .map(s => a.fotos.slots && a.fotos.slots[s.key] ? { key:s.key, label:s.label, data:a.fotos.slots[s.key].data } : null)
+    .filter(p => p && p.data);
+  const coverKey = getCoverSlotKey(a.formato);
+  if(coverKey){
+    const coverIdx = slotPhotos.findIndex(p => p.key === coverKey);
+    if(coverIdx > 0){
+      const [coverPhoto] = slotPhotos.splice(coverIdx, 1);
+      slotPhotos.unshift(coverPhoto);
+    }
+  }
+  const extraPhotos = (a.fotos.extra||[]).filter(p=>p.data).map(p => ({ label: p.label || "Foto adicional", data:p.data }));
+  return slotPhotos.concat(extraPhotos);
+}
+
+// Algunas fotos traídas de Discogs pueden haber quedado guardadas como
+// una URL remota (https://...) en vez de una imagen local en base64,
+// si en su momento falló la descarga (ver `applyDiscogsSelection`). Se
+// ven bien en pantalla porque el navegador puede mostrar una <img> o un
+// fondo CSS de cualquier origen, pero html2canvas (usado para la Ficha
+// en PDF) no puede "leer" los píxeles de una imagen de otro dominio sin
+// que ese dominio permita CORS, así que en el PDF esa foto sale en
+// blanco. Aquí se intenta descargarlas de nuevo y convertirlas a base64
+// local antes de generar el PDF; si se logra, además se guarda el
+// cambio en el álbum (auto-reparación) para no tener que repetirlo.
+async function asegurarFotosDiscogsLocales(a){
+  let cambios = false;
+  let fallos = 0;
+  const fijar = async (foto) => {
+    if(!foto || typeof foto.data !== "string" || !/^https?:\/\//i.test(foto.data)) return;
+    try{
+      const rawDataUrl = await urlToDataUrl(foto.data);
+      foto.data = await comprimirFotoCompleta(rawDataUrl);
+      foto.thumb = await generateThumbnail(rawDataUrl);
+      cambios = true;
+    }catch(err){
+      console.error(err);
+      fallos++;
+    }
+  };
+  const slots = (a.fotos && a.fotos.slots) || {};
+  for(const key of Object.keys(slots)) await fijar(slots[key]);
+  const extra = (a.fotos && a.fotos.extra) || [];
+  for(const foto of extra) await fijar(foto);
+  return { cambios, fallos };
+}
+
+async function esperarImagenes(el){
+  const imgs = Array.from(el.querySelectorAll("img"));
+  await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(res => { img.onload = res; img.onerror = res; })));
+}
+
+// Rasteriza `el` con html2canvas y lo escala (manteniendo proporción)
+// para que quepa completo dentro de una sola página A4 de `pdf`, en
+// vez de recortarlo en varias páginas: la ficha siempre sale en una
+// sola hoja, aunque el contenido se vea un poco más pequeño cuando el
+// álbum tiene muchas fotos o muchas canciones.
+async function agregarHojaUnicaPdf(pdf, el){
+  await esperarImagenes(el);
+  const canvas = await window.html2canvas(el, { backgroundColor: "#1C1712", scale: 2, useCORS: true });
+  const imgData = canvas.toDataURL("image/jpeg", 0.93);
+  const pageW = pdf.internal.pageSize.getWidth();
+  const pageH = pdf.internal.pageSize.getHeight();
+  const margin = 18;
+  const maxW = pageW - margin * 2;
+  const maxH = pageH - margin * 2;
+  const ratio = Math.min(maxW / canvas.width, maxH / canvas.height);
+  const imgW = canvas.width * ratio;
+  const imgH = canvas.height * ratio;
+  const x = (pageW - imgW) / 2;
+  const y = (pageH - imgH) / 2;
+  pdf.addImage(imgData, "JPEG", x, y, imgW, imgH);
+}
+
+async function exportAlbumPDF(id){
+  const a = albums.find(x=>x.id===id);
+  if(!a) return;
+  if(!window.jspdf || !window.jspdf.jsPDF || !window.html2canvas){
+    toast("No se pudo cargar el generador de PDF. Revisa tu conexión e inténtalo de nuevo.");
+    return;
+  }
+  toast("Generando ficha en PDF…", 4000);
+
+  const { cambios: fotosReparadas, fallos: fotosFallidas } = await asegurarFotosDiscogsLocales(a);
+  if(fotosReparadas){
+    try{ await dbPut(a); }catch(err){ console.error(err); }
+  }
+  if(fotosFallidas){
+    toast(`No se pudo descargar ${fotosFallidas} foto(s) de Discogs para el PDF; se omitirán.`, 5500);
+  }
+
+  const cfg = FORMATOS[a.formato.tipo] || FORMATOS.LP;
+  const allPhotos = getAllPhotosOrdered(a).filter(p => typeof p.data === "string" && p.data.startsWith("data:"));
+  const cover = allPhotos[0] ? allPhotos[0].data : null;
+  const galeria = allPhotos.slice(1);
+  const secondaries = getSecondaryArtists(a);
+  const otherGenres = getOtherGenres(a);
+  const allGenres = [];
+  if(a.generoPrincipal && a.generoPrincipal.trim()) allGenres.push(a.generoPrincipal.trim());
+  allGenres.push(...otherGenres);
+  const formatoDesc = a.formato.tipo === "SENCILLO_VINILO"
+    ? `${cfg.label} · ${a.formato.rpm} RPM`
+    : a.formato.tipo === "OTRO" ? (a.formato.nombreOtro || "Otro formato")
+    : a.formato.tipo === "CD" ? `CD · ${Math.min(5,Math.max(1,parseInt(a.formato.numDiscos||1,10)))} disco${(a.formato.numDiscos||1)>1?'s':''}`
+    : cfg.label;
+
+  const holder = document.createElement("div");
+  holder.style.cssText = "position:fixed; left:-9999px; top:0; z-index:-1;";
+  document.body.appendChild(holder);
+
+  // Una sola hoja con dos columnas (datos+fotos a la izquierda, lista de
+  // canciones a la derecha) para que quepa todo en una sola página del PDF.
+  const hoja = document.createElement("div");
+  hoja.style.cssText = "background:var(--bg); width:960px; padding:34px; box-sizing:border-box; font-family:var(--font-body); color:var(--text);";
+  hoja.innerHTML = `
+    <div style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted); letter-spacing:1.5px; text-transform:uppercase; margin-bottom:8px;">El Baúl Musical · Ficha de álbum</div>
+    <h1 style="font-family:var(--font-display); color:var(--paper); font-size:27px; margin:0 0 4px; line-height:1.2;">${escapeHtml(a.nombreAlbum || "Sin título")}</h1>
+    <div style="color:var(--amber-bright); font-weight:700; font-size:15px; margin-bottom:18px;">${escapeHtml(a.artistaPrincipal || "")}</div>
+    <div style="display:grid; grid-template-columns:320px 1fr; gap:28px; align-items:start;">
+      <div>
+        <div class="detail-cover" style="width:100%; aspect-ratio:1/1; ${cover?`background-image:url('${cover}')`:''}"></div>
+        <dl style="margin-top:14px;">
+          <dt>Fecha de lanzamiento</dt><dd>${formatFecha(a.fechaLanzamiento)}</dd>
+          ${secondaries.length ? `<dt>Artistas invitados</dt><dd>${secondaries.map(escapeHtml).join(", ")}</dd>` : ""}
+          ${a.artistaAcompanante && a.artistaAcompanante.trim() ? `<dt>Orquesta</dt><dd>${escapeHtml(a.artistaAcompanante.trim())}</dd>` : ""}
+          <dt>Género${allGenres.length>1?"s":""}</dt><dd>${allGenres.length ? allGenres.map(escapeHtml).join(", ") : "—"}</dd>
+          <dt>Formato</dt><dd>${escapeHtml(formatoDesc)}</dd>
+          <dt>Disquera</dt><dd>${a.disquera ? escapeHtml(a.disquera) : "—"}</dd>
+          ${a.pais ? `<dt>País</dt><dd>${escapeHtml(a.pais)}</dd>` : ""}
+          ${(a.catalogo && a.catalogo.identificador) ? `<dt>N.º de catálogo</dt><dd>${escapeHtml(a.catalogo.identificador)}${(a.formato.tipo==="LP"||a.formato.tipo==="SENCILLO_VINILO") ? ` (${a.catalogo.modoSonido==="mono"?"Monofónico":"Estéreo"})` : ""}</dd>` : ""}
+          ${calcularDuracionTotalAlbum(a) ? `<dt>Duración</dt><dd>${escapeHtml(calcularDuracionTotalAlbum(a))}</dd>` : ""}
+          ${creditosTecnicosLine(a) ? `<dt>Carátula</dt><dd>${creditosTecnicosLine(a)}</dd>` : ""}
+        </dl>
+        ${galeria.length ? `
+        <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-muted); letter-spacing:1px; text-transform:uppercase; margin:16px 0 8px;">Otras fotos (${galeria.length})</div>
+        <div style="display:grid; grid-template-columns:repeat(3,1fr); gap:8px;">${galeria.map(p => `
+          <div>
+            <img src="${p.data}" alt="${escapeHtml(p.label)}" style="width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:6px; border:1px solid var(--border);">
+            <div style="font-size:9px; color:var(--text-muted); margin-top:2px; text-align:center;">${escapeHtml(p.label)}</div>
+          </div>`).join("")}</div>` : ""}
+      </div>
+      <div>
+        <div style="font-family:var(--font-mono); font-size:10px; color:var(--text-muted); letter-spacing:1px; text-transform:uppercase; margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border);">Lista de canciones</div>
+        ${renderTracklistDetail(a)}
+      </div>
+    </div>
+  `;
+  holder.appendChild(hoja);
+
+  try{
+    const { jsPDF } = window.jspdf;
+    const pdf = new jsPDF({ unit: "pt", format: "a4" });
+    await agregarHojaUnicaPdf(pdf, hoja);
+    const safeName = (a.nombreAlbum || "album").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g,"")
+      .replace(/[^a-z0-9]+/g,"-").replace(/(^-|-$)/g,"") || "album";
+    pdf.save(`ficha-${safeName}.pdf`);
+  }catch(err){
+    console.error(err);
+    toast("No se pudo generar el PDF. Inténtalo de nuevo.", 6000);
+  }finally{
+    holder.remove();
+  }
+}
+
+/* ----------------------------------------------------------------------
+ * SINCRONIZACIÓN EN TIEMPO REAL CON FIRESTORE
+ * Se suscribe a la subcolección de álbumes del usuario actual con
+ * `onSnapshot`, así que cualquier cambio (hecho aquí mismo o desde otro
+ * dispositivo con la misma cuenta) actualiza `albums` y vuelve a pintar
+ * la cuadrícula automáticamente. `includeMetadataChanges` permite además
+ * marcar cada álbum como "sincronizado" o "pendiente" según venga de la
+ * caché local o ya esté confirmado por el servidor.
+ * ---------------------------------------------------------------------- */
+function iniciarSyncAlbumes(uid){
+  const { dbFs, collection, onSnapshot } = window.__fb;
+  const colRef = collection(dbFs, "users", uid, "albums");
+
+  unsubscribeAlbums = onSnapshot(colRef, { includeMetadataChanges: true }, (snapshot) => {
+    albums = snapshot.docs.map(d => d.data());
+    syncStatus = {};
+    snapshot.docs.forEach(d => {
+      syncStatus[d.id] = !(d.metadata.hasPendingWrites || d.metadata.fromCache);
+    });
+    renderMain();
+    const detailOv = document.getElementById("detailOverlay");
+    if(detailOv && detailOv.dataset.albumId && albums.some(a => a.id === detailOv.dataset.albumId)){
+      openDetail(detailOv.dataset.albumId);
+    }
+  }, (err) => {
+    console.error(err);
+    toast("Error de sincronización: " + err.message);
+  });
+}
+
+/* ----------------------------------------------------------------------
+ * AUTENTICACIÓN
+ * Usa el proveedor de Google de Firebase Auth. Mientras no haya sesión
+ * iniciada se muestra la pantalla de login (#loginOverlay) y no se carga
+ * ningún dato; al autenticarse se inicia la sincronización de álbumes
+ * (`iniciarSyncAlbumes`) para ese usuario.
+ * ---------------------------------------------------------------------- */
+function setupAuth(){
+  const { auth, GoogleAuthProvider, signInWithPopup, signInWithCredential, signOut, onAuthStateChanged } = window.__fb;
+
+  document.getElementById("btnGoogleLogin").onclick = async () => {
+    // Dentro de la app de escritorio (Electron), el login se hace en el
+    // navegador del sistema: `preload.js` expone `window.electronAuth`
+    // solo quen se ejecuta dentro de Electron. Si no existe, es porque se
+    // abrió en un navegador normal y se usa el popup de siempre.
+    if(window.electronAuth && window.electronAuth.isElectron){
+      const btn = document.getElementById("btnGoogleLogin");
+      const textoOriginal = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Abriendo el navegador…";
+      try{
+        const { idToken } = await window.electronAuth.signInWithGoogle();
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+      }catch(err){
+        toast("Error al iniciar sesión: " + err.message, 6000);
+      }finally{
+        btn.disabled = false;
+        btn.textContent = textoOriginal;
+      }
+      return;
+    }
+    const provider = new GoogleAuthProvider();
+    signInWithPopup(auth, provider).catch(err => toast("Error al iniciar sesión: " + err.message));
+  };
+
+  document.getElementById("btnLogout").onclick = () => {
+    if(!confirm("¿Cerrar sesión?")) return;
+    signOut(auth).catch(err => toast("Error al cerrar sesión: " + err.message));
+  };
+
+  onAuthStateChanged(auth, async (user) => {
+    if(user){
+      document.getElementById("loginOverlay").style.display = "none";
+      currentUid = user.uid;
+      await init();
+    } else {
+      if(unsubscribeAlbums){ unsubscribeAlbums(); unsubscribeAlbums = null; }
+      albums = [];
+      syncStatus = {};
+      document.getElementById("loginOverlay").style.display = "flex";
+      currentUid = null;
+    }
+  });
+}
+
+
+// Punto de entrada tras autenticarse: conecta los listeners de la UI
+// (buscador, orden, exportar/importar) y arranca la sincronización.
+async function init(){
+  iniciarSyncAlbumes(currentUid);
+
+  document.getElementById("btnNuevo").onclick = () => openForm();
+  document.getElementById("searchInput").oninput = (e) => { searchTerm = e.target.value; renderMain(); };
+  const scopePlaceholders = {
+    todos: "Buscar por álbum, artista, disquera, año o canción…",
+    album: "Buscar por nombre de álbum…",
+    artista: "Buscar por artista principal…",
+    acompanante: "Buscar por acompañamiento musical…",
+    disquera: "Buscar por disquera…",
+    anio: "Buscar por año…",
+    formato: "Buscar por formato (LP, CD, 45 RPM…)…",
+    cancion: "Buscar por nombre de canción…",
+  };
+  document.getElementById("searchScopeSelect").onchange = (e) => {
+    searchScope = e.target.value;
+    document.getElementById("searchInput").placeholder = scopePlaceholders[searchScope] || scopePlaceholders.todos;
+    renderMain();
+  };
+  document.getElementById("sortSelect").onchange = (e) => { sortMode = e.target.value; renderMain(); };
+  document.getElementById("btnExport").onclick = exportBackup;
+  document.getElementById("btnImport").onclick = () => document.getElementById("importFile").click();
+  document.getElementById("importFile").onchange = (e) => {
+    importFiles(e.target.files);
+    e.target.value = "";
+  };
+  document.querySelectorAll("#viewTabs .view-tab").forEach(btn => {
+    btn.onclick = () => {
+      entityFilter = null;
+      currentView = btn.dataset.view;
+      renderMain();
+    };
+  });
+}
+
+document.addEventListener("keydown", (e) => {
+  if(e.key !== "Escape") return;
+  const lb = document.querySelector(".lightbox");
+  if(lb){ lb.remove(); return; }
+  const dp = document.querySelector(".discogs-pick-overlay");
+  if(dp){ dp.remove(); return; }
+  if(document.getElementById("formOverlay")){ requestCloseForm(); return; }
+  if(document.getElementById("detailOverlay")){ closeDetail(); return; }
+});
+
+window.__discApp = {
+  openForm, closeForm, requestCloseForm, openDetail, closeDetail, editFromDetail, deleteAlbum, openLightbox, exportAlbum,
+  openEntityDetail, backToAlbums, backToArtists, compareVersions, shareAlbum, exportAlbumPDF
+};
+
+document.addEventListener("DOMContentLoaded", async () => {
+  const esCompartido = await tryRenderPublicShare();
+  if(!esCompartido) setupAuth();
+});
+
+window.__fb.persistenceReady.then(result => {
+  if(result.ok) return;
+  const msg = result.code === "failed-precondition"
+    ? "Este catálogo está abierto en otra pestaña del navegador: aquí no se podrán guardar cambios sin conexión. Cierra la otra pestaña para habilitar el modo offline en esta."
+    : "Tu navegador no permite guardar cambios sin conexión en esta app. Los cambios solo se guardarán mientras tengas internet.";
+  toast(msg, 9000);
+});
+})();
+</script>
+</body>
+</html>
