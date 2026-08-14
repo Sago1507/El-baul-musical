@@ -17,14 +17,14 @@ jobs:
       - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 20 
           cache: 'npm'
 
       - name: Instalar dependencias
         run: npm install
 
       - name: Compilar para macOS
-        run: npx electron-builder --mac
+        run: npx --yes electron-builder --mac
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
